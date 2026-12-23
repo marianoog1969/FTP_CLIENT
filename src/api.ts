@@ -52,7 +52,8 @@ export interface Prepared {
 }
 
 export interface Progress {
-  current: string;
+  /** Archivos que se están copiando a la vez. */
+  current: string[];
   filesDone: number;
   filesTotal: number;
   bytesDone: number;
@@ -93,6 +94,26 @@ export interface Site {
   remoteDir: string | null;
   localDir: string | null;
   hasPassword: boolean;
+}
+
+export interface Imported {
+  added: number;
+  repeated: number;
+  withoutPassword: string[];
+  unknown: string[];
+}
+
+export interface Settings {
+  /** Archivos que se copian a la vez en cada conexión. */
+  connections: number;
+  /** En KB por segundo. Cero es sin límite. */
+  uploadLimit: number;
+  downloadLimit: number;
+}
+
+export interface About {
+  version: string;
+  dataDir: string;
 }
 
 export interface Folder {
@@ -155,6 +176,17 @@ export const api = {
   saveSite: (site: Site, password: string | null) => invoke<Site>("save_site", { site, password }),
   deleteSite: (id: string) => invoke<void>("delete_site", { id }),
 
+  filezillaFile: () => invoke<string | null>("filezilla_file"),
+  importSites: (path: string) => invoke<Imported>("import_sites", { path }),
+  exportSites: (path: string) => invoke<number>("export_sites", { path }),
+
+  getSettings: () => invoke<Settings>("get_settings"),
+  saveSettings: (settings: Settings) => invoke<Settings>("save_settings", { settings }),
+  about: () => invoke<About>("about"),
+  openDataDir: () => invoke<void>("open_data_dir"),
+  openWebsite: () => invoke<void>("open_website"),
+  openDownloads: () => invoke<void>("open_downloads"),
+
   listRemote: (tab: number, path: string) => invoke<Listing>("list_remote", { tab, path }),
   makeRemoteDir: (tab: number, dir: string, name: string) =>
     invoke<void>("make_remote_dir", { tab, dir, name }),
@@ -178,9 +210,10 @@ export const api = {
   prepare: (tab: number, request: TransferRequest) =>
     invoke<Prepared>("prepare_transfer", { tab, request }),
   start: (id: number, onConflict: OnConflict) => invoke<void>("start_transfer", { id, onConflict }),
+  listTransfers: () => invoke<Job[]>("list_transfers"),
   pause: (id: number) => invoke<void>("pause_transfer", { id }),
   resume: (tab: number, id: number) => invoke<void>("resume_transfer", { tab, id }),
-  cancel: (id: number) => invoke<void>("cancel_transfer", { id }),
+  cancel: (tab: number, id: number) => invoke<void>("cancel_transfer", { tab, id }),
   remove: (id: number) => invoke<void>("remove_transfer", { id }),
 
   edit: (tab: number, dir: string, name: string, editor: string | null) =>

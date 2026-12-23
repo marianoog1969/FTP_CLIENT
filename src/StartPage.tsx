@@ -1,7 +1,9 @@
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save as saveFile } from "@tauri-apps/plugin-dialog";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { api, errorText, type ConnectParams, type Protocol, type Site } from "./api";
+import { count } from "./format";
 import { Icon } from "./Icon";
+import { ImportDialog } from "./ImportDialog";
 import { PROTOCOLS } from "./protocols";
 
 const NEW: Site = {
@@ -41,6 +43,8 @@ export function StartPage({ visible, connecting, error, onSite, onConnect }: Pro
   const [removing, setRemoving] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const [search, setSearch] = useState("");
+  const [importing, setImporting] = useState(false);
+  const [exported, setExported] = useState<string | null>(null);
   const form = useRef<HTMLFormElement>(null);
   const isNew = site.id === "";
 
@@ -147,6 +151,22 @@ export function StartPage({ visible, connecting, error, onSite, onConnect }: Pro
     if (path) set({ localDir: path });
   };
 
+  const exportAll = async () => {
+    setExported(null);
+    try {
+      const path = await saveFile({
+        title: "Exportar los sitios",
+        defaultPath: "sitios-ftp.json",
+        filters: [{ name: "Sitios", extensions: ["json"] }],
+      });
+      if (!path) return;
+      const total = await api.exportSites(path);
+      setExported(`${count(total, "sitio exportado", "sitios exportados")}, sin contraseñas.`);
+    } catch (e) {
+      setExported(errorText(e));
+    }
+  };
+
   const usesKey = site.protocol === "sftp" && site.keyFile !== null;
   const wanted = search.trim().toLowerCase();
   const shown = (sites ?? []).filter((s) =>
@@ -197,6 +217,24 @@ export function StartPage({ visible, connecting, error, onSite, onConnect }: Pro
                 : "Guarda aquí los servidores que uses. La próxima vez conectarás con un doble clic."}
             </p>
           )}
+        </div>
+        {exported && (
+          <p className="hint" role="status">
+            {exported}
+          </p>
+        )}
+        <div className="site-list-foot">
+          <button type="button" className="quiet" onClick={() => setImporting(true)}>
+            Importar…
+          </button>
+          <button
+            type="button"
+            className="quiet"
+            disabled={!sites?.length}
+            onClick={() => void exportAll()}
+          >
+            Exportar…
+          </button>
         </div>
       </aside>
 
@@ -371,6 +409,18 @@ export function StartPage({ visible, connecting, error, onSite, onConnect }: Pro
           </div>
         </footer>
       </form>
+
+      {importing && (
+        <ImportDialog
+          onImported={() => {
+            void api.listSites().then((all) => {
+              setSites(all);
+              if (isNew && !dirty && all[0]) pick(all[0]);
+            });
+          }}
+          onClose={() => setImporting(false)}
+        />
+      )}
     </main>
   );
 }

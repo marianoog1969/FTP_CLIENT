@@ -20,6 +20,7 @@ interface Props {
   editor: string;
   onEditor: (path: string) => void;
   onClear: () => void;
+  onResume: (jobs: Job[]) => void;
   onUploadEdit: (edit: Edit) => void;
   onCloseEdit: (edit: Edit) => void;
 }
@@ -84,7 +85,7 @@ export function Activity(props: Props) {
           </button>
         )}
         {tab === "jobs" && paused.length > 0 && (
-          <button type="button" onClick={() => paused.forEach((j) => void api.resume(j.tab, j.id))}>
+          <button type="button" onClick={() => props.onResume(paused)}>
             Reanudar todo
           </button>
         )}
@@ -138,7 +139,7 @@ export function Activity(props: Props) {
             </article>
           ))}
           {jobs.map((job) => (
-            <JobRow key={job.id} job={job} />
+            <JobRow key={job.id} job={job} onResume={() => props.onResume([job])} />
           ))}
         </div>
       )}
@@ -189,7 +190,7 @@ export function Activity(props: Props) {
   );
 }
 
-function JobRow({ job }: { job: Job }) {
+function JobRow({ job, onResume }: { job: Job; onResume: () => void }) {
   const [open, setOpen] = useState(false);
   const { problems, progress: p } = job;
   const failed =
@@ -232,15 +233,15 @@ function JobRow({ job }: { job: Job }) {
           </button>
         )}
         {canRetry(job) && (
-          <button type="button" className="small" onClick={() => void api.resume(job.tab, job.id)}>
+          <button type="button" className="small" onClick={onResume}>
             Reintentar
           </button>
         )}
         {(job.state === "running" || job.state === "waiting") &&
           tool("pause", "Pausar", () => void api.pause(job.id))}
-        {job.state === "paused" && tool("play", "Reanudar", () => void api.resume(job.tab, job.id))}
+        {job.state === "paused" && tool("play", "Reanudar", onResume)}
         {(isOpen(job) || job.state === "failed") &&
-          tool("close", "Cancelar", () => void api.cancel(job.id))}
+          tool("close", "Cancelar", () => void api.cancel(job.tab, job.id))}
       </div>
       <div
         className="track"
@@ -269,7 +270,8 @@ function status(job: Job): string {
     case "waiting":
       return p ? `En espera, ${size}` : "En espera";
     case "paused":
-      return p ? `En pausa, ${size}` : "En pausa";
+      // Los de otro día no se ven junto a su pestaña: hace falta decir de qué servidor son.
+      return ["En pausa", size, job.tab === 0 && job.host].filter(Boolean).join(", ");
     case "failed":
       return `Detenida: ${job.error ?? ""}`;
     case "cancelled":
@@ -288,7 +290,9 @@ function status(job: Job): string {
   }
   if (!p) return upload ? "Subiendo…" : "Bajando…";
   if (p.notice) return p.notice;
-  const parts = [`${upload ? "Subiendo" : "Bajando"} ${p.current}`, size];
+  const [first, ...others] = p.current;
+  const names = first ? ` ${first}${others.length > 0 ? ` y ${others.length} más` : ""}` : "";
+  const parts = [(upload ? "Subiendo" : "Bajando") + names, size];
   if (p.filesTotal > 1)
     parts.push(`${p.filesDone} de ${count(p.filesTotal, "archivo", "archivos")}`);
   if (p.speed) {

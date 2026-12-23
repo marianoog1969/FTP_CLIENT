@@ -12,6 +12,7 @@ import {
 } from "react";
 import type { Entry } from "./api";
 import { bytes, count, when } from "./format";
+import { matcher } from "./filter";
 import { fileIcon, Icon } from "./Icon";
 import { Menu, type MenuItem } from "./Menu";
 import { PathBar } from "./PathBar";
@@ -77,8 +78,16 @@ export function FilePane(props: Props) {
   const [ghost, setGhost] = useState<{ x: number; y: number; names: string[] } | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; names: string[] } | null>(null);
   const scroller = useRef<HTMLDivElement>(null);
+  // `null` si no se está filtrando.
+  const [filter, setFilter] = useState<string | null>(null);
+  const filterInput = useRef<HTMLInputElement>(null);
 
-  const rows = useMemo(() => sorted(entries, sort.key, sort.descending), [entries, sort]);
+  const all = useMemo(() => sorted(entries, sort.key, sort.descending), [entries, sort]);
+  const rows = useMemo(() => {
+    if (!filter?.trim()) return all;
+    const matches = matcher(filter);
+    return all.filter((e) => matches(e.name));
+  }, [all, filter]);
   const chosen = useMemo(() => new Set(selected), [selected]);
   const virtual = useVirtualizer({
     count: rows.length,
@@ -91,7 +100,23 @@ export function FilePane(props: Props) {
     setCursor(0);
     anchor.current = 0;
     scroller.current?.scrollTo({ top: 0 });
+    setFilter(null);
   }, [path]);
+
+  // Lo que el filtro esconde deja de estar seleccionado: no se borra ni se copia nada sin verlo.
+  useEffect(() => {
+    const visible = new Set(rows.map((e) => e.name));
+    if (selected.some((name) => !visible.has(name))) onSelect(selected.filter((n) => visible.has(n)));
+  }, [rows, selected, onSelect]);
+
+  const toggleFilter = () => {
+    if (filter === null) setFilter("");
+    else closeFilter();
+  };
+  const closeFilter = () => {
+    setFilter(null);
+    scroller.current?.focus();
+  };
 
   const range = (from: number, to: number) =>
     rows.slice(Math.min(from, to), Math.max(from, to) + 1).map((e) => e.name);
@@ -250,6 +275,12 @@ export function FilePane(props: Props) {
       className={`pane ${side}${props.dropping ? " drop-target" : ""}`}
       data-pane={side}
       aria-label={props.title}
+      onKeyDown={(e) => {
+        if (e.key !== "f" || !e.ctrlKey || !active) return;
+        e.preventDefault();
+        setFilter((f) => f ?? "");
+        filterInput.current?.select();
+      }}
     >
       <div className="pane-head">{props.head}</div>
       <div className="path">
@@ -279,6 +310,17 @@ export function FilePane(props: Props) {
         <button
           type="button"
           className="tool"
+          title="Filtrar por nombre (Ctrl+F)"
+          aria-label="Filtrar por nombre"
+          aria-pressed={filter !== null}
+          disabled={!active}
+          onClick={toggleFilter}
+        >
+          <Icon name="search" />
+        </button>
+        <button
+          type="button"
+          className="tool"
           title="Actualizar (F5)"
           aria-label="Actualizar"
           disabled={!active}
@@ -297,6 +339,34 @@ export function FilePane(props: Props) {
           <Icon name="newFolder" />
         </button>
       </div>
+
+      {filter !== null && (
+        <div className="filter">
+          <input
+            ref={filterInput}
+            autoFocus
+            type="text"
+            spellCheck={false}
+            aria-label="Filtrar por nombre"
+            placeholder="Parte del nombre, o *.jpg"
+            value={filter}
+            onChange={(e) => {
+              setFilter(e.target.value);
+              setCursor(0);
+              anchor.current = 0;
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") closeFilter();
+              else if (e.key === "ArrowDown" || e.key === "Enter") scroller.current?.focus();
+              else return;
+              e.preventDefault();
+            }}
+          />
+          <button type="button" onClick={closeFilter}>
+            Quitar el filtro
+          </button>
+        </div>
+      )}
 
       <div className="pane-body">
         {props.aside}
@@ -331,7 +401,7 @@ export function FilePane(props: Props) {
             )}
             {active && !props.error && !props.loading && rows.length === 0 && (
               <div className="empty">
-                <p>Esta carpeta está vacía.</p>
+                <p>{all.length > 0 ? "Ningún nombre coincide con el filtro." : "Esta carpeta está vacía."}</p>
               </div>
             )}
             {!props.error && (
@@ -379,7 +449,9 @@ export function FilePane(props: Props) {
             : active &&
               (selected.length > 0
                 ? `${count(selected.length, "seleccionado", "seleccionados")}, ${bytes(selectedSize)}`
-                : count(rows.length, "elemento", "elementos")))}
+                : rows.length < all.length
+                  ? `${rows.length} de ${count(all.length, "elemento", "elementos")}`
+                  : count(rows.length, "elemento", "elementos")))}
       </footer>
 
       {menu && <Menu x={menu.x} y={menu.y} groups={menuGroups(menu.names)} onClose={closeMenu} />}

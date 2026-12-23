@@ -1,13 +1,16 @@
 //! Gestor de sitios. Los datos van a un JSON y las contraseñas, aparte, al almacén de Windows.
 
-use std::{path::PathBuf, sync::Mutex};
+use std::{
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
     engine::{ConnectParams, Protocol},
-    error::{AppError, Result},
-    secrets, store,
+    error::{local_error, AppError, Result},
+    filezilla, secrets, store,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +30,46 @@ pub struct Site {
     /// Hay una contraseña guardada en Windows.
     #[serde(default)]
     pub has_password: bool,
+}
+
+impl Site {
+    fn connection(&self, password: String) -> ConnectParams {
+        ConnectParams {
+            protocol: self.protocol,
+            host: self.host.clone(),
+            port: self.port,
+            user: self.user.clone(),
+            password,
+            key_file: self.key_file.clone(),
+        }
+    }
+}
+
+/// Sitio que llega de otro programa o de otro equipo.
+pub struct Incoming {
+    pub site: Site,
+    pub password: Option<String>,
+}
+
+/// Resultado de importar.
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Imported {
+    pub added: usize,
+    /// Ya estaban.
+    pub repeated: usize,
+    /// Nombres de los que se han añadido sin contraseña ni clave.
+    pub without_password: Vec<String>,
+    /// Nombres de los que usan algo que este programa no tiene.
+    pub unknown: Vec<String>,
+}
+
+/// Archivo con el que se llevan los sitios a otro equipo. No lleva contraseñas.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Export {
+    cliente_ftp: u32,
+    sites: Vec<Site>,
 }
 
 pub struct Sites {
@@ -89,6 +132,61 @@ impl Sites {
         secrets::delete(id)
     }
 
+    /// Escribe todos los sitios en `path`. Devuelve cuántos.
+    pub fn export(&self, path: &Path) -> Result<usize> {
+        let mut sites = self.list();
+        for site in &mut sites {
+            site.id.clear();
+            site.has_password = false;
+        }
+        let count = sites.len();
+        store::save(path, &Export { cliente_ftp: 1, sites })?;
+        Ok(count)
+    }
+
+    /// Añade los sitios de un archivo de FileZilla o de uno escrito por `export`.
+    pub fn import(&self, path: &Path) -> Result<Imported> {
+        let bytes = std::fs::read(path).map_err(|e| local_error(path, e))?;
+        let text = String::from_utf8_lossy(&bytes);
+        let (incoming, unknown) = if text.trim_start_matches('\u{feff}').trim_start().starts_with('<') {
+            filezilla::parse(&text)?
+        } else {
+            let export: Export = serde_json::from_str(&text)
+                .map_err(|_| AppError::other("Ese archivo no es una lista de sitios."))?;
+            let sites = export.sites.into_iter();
+            (sites.map(|site| Incoming { site, password: None }).collect(), Vec::new())
+        };
+        let mut result = Imported { unknown, ..Default::default() };
+        for Incoming { mut site, password } in incoming {
+            site.id.clear();
+            let same = |s: &Site| {
+                (&s.name, s.protocol, &s.host, s.port, &s.user)
+                    == (&site.name, site.protocol, &site.host, site.port, &site.user)
+            };
+            if self.list().iter().any(same) {
+                result.repeated += 1;
+                continue;
+            }
+            let bare = password.is_none() && site.key_file.is_none();
+            // Si Windows no guarda la contraseña, el sitio se añade igual y la pedirá.
+            let (saved, bare) = match self.save(site.clone(), password.clone()) {
+                Err(_) if password.is_some() => (self.save(site, None)?, true),
+                saved => (saved?, bare),
+            };
+            if bare {
+                result.without_password.push(saved.name);
+            }
+            result.added += 1;
+        }
+        Ok(result)
+    }
+
+    /// Datos para conectar con una cuenta, si hay un sitio que la tenga con su contraseña.
+    pub fn account(&self, server_key: &str) -> Option<ConnectParams> {
+        let same = |s: &Site| s.connection(String::new()).server_key() == server_key;
+        self.list().into_iter().filter(same).find_map(|site| self.params(&site.id, None).ok().flatten())
+    }
+
     /// Datos para conectar. `None` si el sitio no tiene contraseña guardada y no se ha escrito.
     pub fn params(&self, id: &str, typed: Option<String>) -> Result<Option<ConnectParams>> {
         let site = self.list().into_iter().find(|s| s.id == id);
@@ -102,14 +200,7 @@ impl Sites {
                 None => return Ok(None),
             },
         };
-        Ok(Some(ConnectParams {
-            protocol: site.protocol,
-            host: site.host,
-            port: site.port,
-            user: site.user,
-            password,
-            key_file: site.key_file,
-        }))
+        Ok(Some(site.connection(password)))
     }
 }
 
@@ -156,5 +247,34 @@ mod tests {
         assert_eq!(sites.params(&saved.id, Some("a mano".into())).unwrap().unwrap().password, "a mano");
         sites.delete(&saved.id).unwrap();
         assert!(sites.list().is_empty());
+    }
+
+    #[test]
+    fn exports_without_passwords_and_imports_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let sites = Sites::open(dir.path().join("sitios.json"));
+        let site = Site {
+            id: String::new(),
+            name: "Web".into(),
+            protocol: Protocol::Ftps,
+            host: "ejemplo.es".into(),
+            port: 21,
+            user: "ana".into(),
+            key_file: None,
+            remote_dir: Some("/www".into()),
+            local_dir: None,
+            has_password: false,
+        };
+        sites.save(site, Some("secreta".into())).unwrap();
+        let file = dir.path().join("exportado.json");
+        assert_eq!(sites.export(&file).unwrap(), 1);
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("secreta"));
+        assert_eq!(sites.import(&file).unwrap(), Imported { repeated: 1, ..Default::default() });
+
+        let other = Sites::open(dir.path().join("otro.json"));
+        let expected = Imported { added: 1, without_password: vec!["Web".into()], ..Default::default() };
+        assert_eq!(other.import(&file).unwrap(), expected);
+        assert_eq!(other.list()[0].remote_dir.as_deref(), Some("/www"));
+        assert!(!other.list()[0].has_password);
     }
 }

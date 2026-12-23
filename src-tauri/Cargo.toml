@@ -28,6 +28,9 @@ russh = { version = "0.67", default-features = false, features = [
 ] }
 russh-sftp = { version = "4.0", features = ["raw-string"] }
 tokio-util = "0.7"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+roxmltree = "0.21"
+base64 = "0.22"
 tauri-plugin-dialog = "2.9"
 encoding_rs = "0.8"
 sha2 = "0.10"

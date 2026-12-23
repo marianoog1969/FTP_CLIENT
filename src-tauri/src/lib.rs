@@ -1,12 +1,15 @@
 pub mod edit;
 pub mod engine;
 pub mod error;
+pub mod filezilla;
+pub mod limits;
 pub mod local;
 pub mod marks;
 pub mod ops;
 pub mod queue;
 mod secrets;
 pub mod session;
+pub mod settings;
 pub mod sites;
 mod store;
 pub mod sync;
@@ -18,7 +21,7 @@ mod webview_loader;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
 
 use serde::Serialize;
@@ -28,25 +31,32 @@ use tokio_util::sync::CancellationToken;
 use edit::{EditView, Edits, Uploaded};
 use engine::{ConnectParams, Context, Entry};
 use error::{AppError, Result};
+use limits::Limits;
 use local::{Folder, FolderKind};
 use marks::Marks;
 use ops::{Report, Scope};
-use queue::Queue;
+use queue::{JobView, Queue};
 use session::Session;
-use sites::{Site, Sites};
+use settings::{Settings, SettingsStore};
+use sites::{Imported, Site, Sites};
 use sync::Comparison;
 use transfer::{OnConflict, PlanSummary, Request};
 use trust::TrustStore;
 
 #[cfg(all(windows, target_env = "gnu"))]
 const APP_ID: &str = "es.clienteftp.app";
+const WEBSITE: &str = "https://github.com/marianoog1969/FTP_CLIENT";
 
 struct AppState {
     trust: Arc<TrustStore>,
     sites: Sites,
     /// Una sesión por pestaña.
     sessions: Mutex<HashMap<u64, Arc<Session>>>,
-    queue: Queue,
+    /// Sesiones abiertas solo para continuar transferencias, por cuenta.
+    detached: Mutex<HashMap<String, Weak<Session>>>,
+    queue: Arc<Queue>,
+    settings: SettingsStore,
+    limits: Arc<Limits>,
     edits: Arc<Edits>,
     /// Última comparación de carpetas de cada pestaña.
     comparisons: Mutex<HashMap<u64, (Arc<Session>, Comparison)>>,
@@ -57,6 +67,48 @@ impl AppState {
     fn session(&self, tab: u64) -> Result<Arc<Session>> {
         let session = self.sessions.lock().unwrap().get(&tab).cloned();
         session.ok_or_else(|| AppError::other("No hay ninguna conexión abierta."))
+    }
+
+    fn context(&self, app: AppHandle, tab: u64, params: ConnectParams) -> Context {
+        let log = Arc::new(move |line: String| {
+            let _ = app.emit("log", LogLine { tab, line });
+        });
+        let mut ctx = Context::new(params, self.trust.clone(), log);
+        ctx.limits = self.limits.clone();
+        ctx
+    }
+
+    /// Conexión con la que seguir un trabajo: la de su pestaña, la de otra con la misma cuenta o
+    /// una nueva con la contraseña de un sitio. `None` si el trabajo ya tiene la suya.
+    fn session_for(&self, app: AppHandle, tab: u64, job: u64) -> Result<Option<(u64, Arc<Session>)>> {
+        let (account, has_session) = self.queue.account(job)?;
+        let key = account.server_key();
+        {
+            let sessions = self.sessions.lock().unwrap();
+            let same = |s: &&Arc<Session>| s.ctx.server_key() == key;
+            let own = sessions.get(&tab).filter(same).map(|s| (tab, s.clone()));
+            let other = || sessions.iter().find(|(_, s)| same(s)).map(|(tab, s)| (*tab, s.clone()));
+            if let Some(found) = own.or_else(other) {
+                return Ok(Some(found));
+            }
+        }
+        if has_session {
+            return Ok(None);
+        }
+        let mut detached = self.detached.lock().unwrap();
+        if let Some(session) = detached.get(&key).and_then(Weak::upgrade) {
+            return Ok(Some((0, session)));
+        }
+        let params = self.sites.account(&key).ok_or_else(|| {
+            AppError::other(format!(
+                "Conéctate a {} con el usuario {} y pulsa Reanudar otra vez.",
+                account.host, account.user
+            ))
+        })?;
+        let session = Arc::new(Session::detached(self.context(app, 0, params)));
+        session.set_connections(self.settings.get().connections);
+        detached.insert(key, Arc::downgrade(&session));
+        Ok(Some((0, session)))
     }
 
     /// Las transferencias a medias se pausan: conservan sus datos y se pueden reanudar.
@@ -108,10 +160,7 @@ async fn open_session(
     start: Option<String>,
 ) -> Result<Listing> {
     state.end_session(tab).await;
-    let log = Arc::new(move |line: String| {
-        let _ = app.emit("log", LogLine { tab, line });
-    });
-    let ctx = Context::new(params, state.trust.clone(), log);
+    let ctx = state.context(app, tab, params);
     if let Some(fingerprint) = accept {
         state.trust.accept(&ctx.trust_key(), &fingerprint)?;
     }
@@ -122,6 +171,7 @@ async fn open_session(
             Err(e) => (session.ctx.log)(format!("No se puede abrir {start}: {e}")),
         }
     }
+    session.set_connections(state.settings.get().connections);
     state.sessions.lock().unwrap().insert(tab, Arc::new(session));
     Ok(Listing { path, entries })
 }
@@ -172,6 +222,71 @@ fn save_site(state: State<'_, AppState>, site: Site, password: Option<String>) -
 #[tauri::command]
 fn delete_site(state: State<'_, AppState>, id: String) -> Result<()> {
     state.sites.delete(&id)
+}
+
+/// Archivo de sitios de FileZilla, si está instalado en este equipo.
+#[tauri::command]
+fn filezilla_file(app: AppHandle) -> Option<PathBuf> {
+    let path = app.path().config_dir().ok()?.join("filezilla").join("sitemanager.xml");
+    path.is_file().then_some(path)
+}
+
+#[tauri::command]
+async fn import_sites(state: State<'_, AppState>, path: PathBuf) -> Result<Imported> {
+    state.sites.import(&path)
+}
+
+#[tauri::command]
+async fn export_sites(state: State<'_, AppState>, path: PathBuf) -> Result<usize> {
+    state.sites.export(&path)
+}
+
+#[tauri::command]
+fn get_settings(state: State<'_, AppState>) -> Settings {
+    state.settings.get()
+}
+
+/// Los cambios valen también para lo que ya está en marcha.
+#[tauri::command]
+async fn save_settings(state: State<'_, AppState>, settings: Settings) -> Result<Settings> {
+    let settings = state.settings.set(settings)?;
+    settings.apply(&state.limits);
+    let detached = state.detached.lock().unwrap().values().filter_map(Weak::upgrade).collect::<Vec<_>>();
+    let open = state.sessions.lock().unwrap().values().cloned().collect::<Vec<_>>();
+    for session in detached.iter().chain(&open) {
+        session.set_connections(settings.connections);
+    }
+    Ok(settings)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct About {
+    version: String,
+    data_dir: PathBuf,
+}
+
+#[tauri::command]
+fn about(app: AppHandle) -> Result<About> {
+    let data_dir = app.path().app_local_data_dir().map_err(|e| AppError::other(e.to_string()))?;
+    Ok(About { version: app.package_info().version.to_string(), data_dir })
+}
+
+/// Abre en el Explorador la carpeta con los datos del programa.
+#[tauri::command]
+fn open_data_dir(app: AppHandle) -> Result<()> {
+    edit::show(&about(app)?.data_dir)
+}
+
+/// Abre la página del proyecto. La dirección es fija: la interfaz no puede abrir otras.
+#[tauri::command]
+fn open_website() -> Result<()> {
+    edit::show(Path::new(WEBSITE))
+}
+
+#[tauri::command]
+fn open_downloads() -> Result<()> {
+    edit::show(Path::new(&format!("{WEBSITE}/releases/latest")))
 }
 
 #[tauri::command]
@@ -377,21 +492,27 @@ async fn start_transfer(state: State<'_, AppState>, id: u64, on_conflict: OnConf
 }
 
 #[tauri::command]
+fn list_transfers(state: State<'_, AppState>) -> Vec<JobView> {
+    state.queue.list()
+}
+
+#[tauri::command]
 fn pause_transfer(state: State<'_, AppState>, id: u64) {
     state.queue.pause(id)
 }
 
 /// Continúa una transferencia pausada o reintenta lo que falló.
 #[tauri::command]
-async fn resume_transfer(state: State<'_, AppState>, tab: u64, id: u64) -> Result<()> {
-    let current = state.session(tab).ok();
+async fn resume_transfer(app: AppHandle, state: State<'_, AppState>, tab: u64, id: u64) -> Result<()> {
+    let current = state.session_for(app, tab, id)?;
     state.queue.resume(id, current).await
 }
 
 // Asíncrona porque puede arrancar una tarea de limpieza, y para eso hace falta estar en Tokio.
 #[tauri::command]
-async fn cancel_transfer(state: State<'_, AppState>, id: u64) -> Result<()> {
-    state.queue.cancel(id);
+async fn cancel_transfer(app: AppHandle, state: State<'_, AppState>, tab: u64, id: u64) -> Result<()> {
+    let current = state.session_for(app, tab, id).ok().flatten().map(|(_, session)| session);
+    state.queue.cancel(id, current);
     Ok(())
 }
 
@@ -479,12 +600,17 @@ pub fn run() {
         .setup(|app| {
             let data = app.path().app_local_data_dir()?;
             let handle = app.handle().clone();
-            let queue = Queue::new(
+            let queue = Arc::new(Queue::open(
+                data.join("cola.json"),
                 Arc::new(Marks::open(data.join("a-medias.json"))),
                 Arc::new(move |job| {
                     let _ = handle.emit("transfer", job);
                 }),
-            );
+            ));
+            tauri::async_runtime::spawn(queue.clone().autosave());
+            let settings = SettingsStore::open(data.join("ajustes.json"));
+            let limits = Arc::new(Limits::default());
+            settings.get().apply(&limits);
             let handle = app.handle().clone();
             let edits = Arc::new(Edits::new(
                 std::env::temp_dir().join("ClienteFTP"),
@@ -498,7 +624,10 @@ pub fn run() {
                 trust: Arc::new(TrustStore::open(data.join("servidores-conocidos.json"))),
                 sites: Sites::open(data.join("sitios.json")),
                 sessions: Mutex::default(),
+                detached: Mutex::default(),
                 queue,
+                settings,
+                limits,
                 edits,
                 comparisons: Mutex::default(),
                 comparing: Mutex::default(),
@@ -512,6 +641,15 @@ pub fn run() {
             list_sites,
             save_site,
             delete_site,
+            filezilla_file,
+            import_sites,
+            export_sites,
+            get_settings,
+            save_settings,
+            about,
+            open_data_dir,
+            open_website,
+            open_downloads,
             list_remote,
             make_remote_dir,
             rename_remote,
@@ -527,6 +665,7 @@ pub fn run() {
             split_paths,
             prepare_transfer,
             start_transfer,
+            list_transfers,
             pause_transfer,
             resume_transfer,
             cancel_transfer,
@@ -539,8 +678,13 @@ pub fn run() {
             cancel_compare,
             apply_sync,
         ])
-        .run(tauri::generate_context!())
-        .expect("no se ha podido iniciar la ventana");
+        .build(tauri::generate_context!())
+        .expect("no se ha podido iniciar la ventana")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                let _ = app.state::<AppState>().queue.save();
+            }
+        });
 }
 
 #[cfg(windows)]

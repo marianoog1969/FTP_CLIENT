@@ -73,6 +73,7 @@ button.link { border: 0; background: none; height: auto; padding: 0; text-decora
 .session-tabs button { border: 0; background: none; color: inherit; }
 .session-tabs > .tool { height: 34px; color: var(--chrome-text); }
 .session-tabs > .tool:hover:not(:disabled) { background: rgb(255 255 255 / 0.12); }
+.session-tabs > .gap { flex: 1; }
 .session-tab { display: flex; align-items: center; height: 34px; min-width: 0; max-width: 230px; border-radius: 8px 8px 0 0; color: var(--chrome-text); }
 .session-tab:hover { background: rgb(255 255 255 / 0.1); }
 .session-tab .session-name { display: block; flex: 1; height: 34px; min-width: 0; padding: 0 12px; overflow: hidden; text-overflow: ellipsis; }
@@ -97,6 +98,7 @@ button.link { border: 0; background: none; height: auto; padding: 0; text-decora
 .site-list [role="option"] > strong { font-weight: 600; }
 .site-list [role="option"] > span { color: var(--muted); font-size: 12px; }
 .site-list .hint { padding: 0 8px; line-height: 1.5; }
+.site-list-foot { display: flex; justify-content: space-between; margin: 0 -4px; }
 .site-form { overflow: auto; padding: 24px 32px 0; scroll-padding-bottom: 80px; }
 .site-form > * { max-width: 620px; }
 .site-form h2 { font-size: 22px; margin-bottom: 18px; overflow: hidden; text-overflow: ellipsis; }
@@ -161,6 +163,10 @@ button.link { border: 0; background: none; height: auto; padding: 0; text-decora
 .crumbs .icon { width: 10px; height: 10px; color: var(--muted); }
 .address .blank { flex: 1 0 24px; height: 30px; padding: 0; border: 0; border-radius: 0; background: none; cursor: text; }
 .address .blank:hover:not(:disabled) { background: none; }
+
+.path .tool[aria-pressed="true"] { color: var(--side); background: var(--side-soft); }
+.filter { display: flex; gap: 8px; padding: 0 10px 8px; }
+.filter input { flex: 1; min-width: 0; user-select: text; }
 
 .pane-body { flex: 1; display: flex; min-height: 0; border-top: 1px solid var(--line); }
 .list { flex: 1; container-type: inline-size; display: flex; flex-direction: column; min-width: 0; }
@@ -252,6 +258,7 @@ button.link { border: 0; background: none; height: auto; padding: 0; text-decora
 
 /* Diálogos */
 dialog { width: 460px; max-width: calc(100vw - 48px); padding: 24px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); color: var(--text); }
+dialog:focus-visible { outline: none; }
 dialog.wide { width: 860px; }
 dialog::backdrop { background: rgb(10 25 38 / 0.45); }
 dialog h2 { font-size: 17px; margin-bottom: 10px; }
@@ -268,6 +275,37 @@ dialog .problems { max-height: 220px; overflow: auto; user-select: text; }
 .rights td { padding: 5px 14px 5px 0; }
 .octal { margin-bottom: 12px; }
 .octal input { width: 80px; }
+
+dialog h3 { font-size: 13px; font-weight: 600; margin: 18px 0 6px; }
+dialog .hint { padding: 0; }
+.settings { display: grid; gap: 4px; }
+.settings .hint { margin-bottom: 14px; font-size: 12px; }
+.settings label + label:not(.check) { margin-top: 10px; }
+.settings select { width: 80px; }
+.unit { display: flex; align-items: center; gap: 8px; color: var(--muted); }
+.unit input { width: 130px; color: var(--text); }
+.about-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.about-row.status { align-items: center; gap: 12px; }
+.publisher { font-weight: 600; user-select: text; }
+.data-dir { padding: 6px 10px; border-radius: 6px; background: var(--raised); overflow-wrap: anywhere; user-select: text; }
+
+/* Manual */
+.manual { display: grid; grid-template-columns: 210px minmax(0, 1fr); height: min(520px, 62vh); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.manual nav { display: flex; flex-direction: column; gap: 2px; padding: 8px; overflow: auto; background: var(--raised); border-right: 1px solid var(--line); }
+.manual nav button { flex: none; justify-content: flex-start; border-color: transparent; background: none; }
+.manual nav button:hover { background: var(--surface); }
+.manual nav button[aria-current] { background: var(--remote-soft); font-weight: 600; }
+.manual article { overflow: auto; padding: 18px 26px 24px; line-height: 1.55; user-select: text; cursor: auto; }
+.manual article:focus-visible { outline-offset: -2px; }
+.manual article > * { max-width: 66ch; }
+.manual h3 { font-size: 18px; margin: 0 0 12px; }
+.manual h4 { font-size: 13px; margin: 20px 0 6px; }
+.manual ol, .manual ul { margin: 0 0 12px; padding-left: 20px; }
+.manual li { margin-bottom: 5px; }
+.manual b { font-weight: 600; }
+.manual kbd { padding: 1px 6px; border: 1px solid var(--line); border-radius: 4px; background: var(--raised); font: inherit; font-size: 12px; white-space: nowrap; }
+.keys { border-collapse: collapse; }
+.keys th { padding: 5px 24px 5px 0; text-align: left; font-weight: 400; }
 
 /* Menú contextual */
 .menu { position: fixed; z-index: 20; min-width: 190px; padding: 4px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); box-shadow: 0 6px 20px rgb(10 25 38 / 0.25); }

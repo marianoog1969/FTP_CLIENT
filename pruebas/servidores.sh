@@ -2,7 +2,7 @@
 # Levanta en este equipo (Linux, como root) servidores reales para tests/servidores.rs:
 #   2121 FTP y FTPS explícito · 2123 FTPS explícito obligatorio, con sesión TLS reutilizada
 #   2124 FTP con ProFTPD, que ofrece MLSD y MFMT
-#   2990 FTPS implícito · 2122 FTP con una sola conexión por cliente · 2222 SFTP
+#   2990 FTPS implícito · 2122 y 2125 FTP con una y dos conexiones por cliente · 2222 SFTP
 # Requiere vsftpd, proftpd-core y openssh-server. En Debian los dos primeros chocan: extrae
 # proftpd-core con «dpkg -x» y pasa la ruta del programa en PROFTPD.
 # Uso: servidores.sh DIRECTORIO_DE_TRABAJO
@@ -32,6 +32,7 @@ ftp mixto 2121 "${tls[@]}" force_local_data_ssl=NO force_local_logins_ssl=NO req
 ftp estricto 2123 "${tls[@]}" force_local_data_ssl=YES force_local_logins_ssl=YES require_ssl_reuse=YES
 ftp implicito 2990 "${tls[@]}" implicit_ssl=YES require_ssl_reuse=YES
 ftp unico 2122 max_per_ip=1
+ftp doble 2125 max_per_ip=2
 
 cat > "$work/proftpd.conf" <<C
 ServerName pruebas

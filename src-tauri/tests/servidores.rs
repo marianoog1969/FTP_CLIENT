@@ -16,6 +16,7 @@ use cliente_ftp_lib::{
     error::{AppError, TrustSubject},
     marks::Marks,
     ops::{self, Scope},
+    queue::{JobView, Queue, State},
     session::Session,
     sync::{self, Action, Comparison, Mode, Reason},
     transfer::{plan, run, Direction, End, OnConflict, Outcome, Plan, Request, Signal, Snapshot},
@@ -72,7 +73,7 @@ impl Setup {
     }
 }
 
-async fn execute(session: &Session, marks: &Marks, plan: &mut Plan) -> (Outcome, Snapshot) {
+async fn execute(session: &Session, marks: &Marks, plan: &Mutex<Plan>) -> (Outcome, Snapshot) {
     let last = Mutex::new(Snapshot::default());
     let report = |s| *last.lock().unwrap() = s;
     let signal = watch::Sender::new(Signal::Run);
@@ -98,7 +99,7 @@ async fn transfer(
     let mut plan = plan(session, marks, &request).await.unwrap();
     let conflicts = plan.summary().conflicts.len();
     plan.resolve(on_conflict);
-    let (outcome, last) = execute(session, marks, &mut plan).await;
+    let (outcome, last) = execute(session, marks, &Mutex::new(plan)).await;
     (conflicts, outcome, last)
 }
 
@@ -278,7 +279,7 @@ fn request(direction: Direction, source_dir: &str, name: &str, target_dir: &str)
 }
 
 /// Ejecuta hasta que se hayan movido `bytes` y entonces manda `signal`.
-async fn interrupt(session: &Session, marks: &Marks, plan: &mut Plan, bytes: u64, signal: Signal) -> Outcome {
+async fn interrupt(session: &Session, marks: &Marks, plan: &Mutex<Plan>, bytes: u64, signal: Signal) -> Outcome {
     let sender = watch::Sender::new(Signal::Run);
     let report = |s: Snapshot| {
         if s.bytes_done > bytes {
@@ -300,8 +301,8 @@ async fn cancel_cleans_up() {
         std::fs::create_dir_all(&local).unwrap();
         std::fs::File::create(local.join("a.bin")).unwrap().set_len(400 << 20).unwrap();
         let request = request(Direction::Upload, local.to_str().unwrap(), "a.bin", &remote);
-        let mut planned = plan(&session, &marks, &request).await.unwrap();
-        let outcome = interrupt(&session, &marks, &mut planned, 5 << 20, Signal::Cancel).await;
+        let planned = Mutex::new(plan(&session, &marks, &request).await.unwrap());
+        let outcome = interrupt(&session, &marks, &planned, 5 << 20, Signal::Cancel).await;
         assert_eq!((outcome.end, outcome.copied), (End::Cancelled, 0));
         let (_, entries) = session.list(&remote).await.unwrap();
         assert!(entries.is_empty(), "queda un archivo a medias");
@@ -327,19 +328,19 @@ async fn resumes_where_it_stopped() {
             request(Direction::Download, &remote, "a.bin", back.to_str().unwrap()),
         ] {
             let direction = request.direction;
-            let mut first = plan(&session, &setup.marks(), &request).await.unwrap();
-            let outcome = interrupt(&session, &setup.marks(), &mut first, 30 << 20, Signal::Pause).await;
+            let first = Mutex::new(plan(&session, &setup.marks(), &request).await.unwrap());
+            let outcome = interrupt(&session, &setup.marks(), &first, 30 << 20, Signal::Pause).await;
             assert_eq!((outcome.end, outcome.copied), (End::Paused, 0));
 
             let marks = setup.marks();
-            let mut second = plan(&session, &marks, &request).await.unwrap();
-            assert!(second.summary().conflicts.is_empty(), "lo que quedó a medias es nuestro");
+            let second = Mutex::new(plan(&session, &marks, &request).await.unwrap());
+            assert!(second.lock().unwrap().summary().conflicts.is_empty(), "lo que quedó a medias es nuestro");
             let start = AtomicU64::new(0);
             let report = |s: Snapshot| {
                 let _ = start.compare_exchange(0, s.bytes_done, Ordering::Relaxed, Ordering::Relaxed);
             };
             let signal = watch::Sender::new(Signal::Run);
-            let outcome = run(&session, &marks, &mut second, signal.subscribe(), &report).await;
+            let outcome = run(&session, &marks, &second, signal.subscribe(), &report).await;
             assert_eq!((outcome.end, outcome.copied), (End::Done, 1), "{:?}", outcome.problems);
             let start = start.into_inner();
             assert!(start > 15 << 20, "{protocol:?} {direction:?} empezó en {start}");
@@ -364,11 +365,18 @@ async fn does_not_resume_over_something_else() {
         let remote = fresh_dir(&session, "ajeno").await;
         let marks = setup.marks();
         let request = request(Direction::Upload, local.to_str().unwrap(), "a.bin", &remote);
-        let mut planned = plan(&session, &marks, &request).await.unwrap();
-        let outcome = interrupt(&session, &marks, &mut planned, 10 << 20, Signal::Pause).await;
+        let planned = Mutex::new(plan(&session, &marks, &request).await.unwrap());
+        let outcome = interrupt(&session, &marks, &planned, 10 << 20, Signal::Pause).await;
         assert_eq!(outcome.end, End::Paused);
+        // El servidor puede estar escribiendo todavía lo último que le llegó.
+        let saved = Path::new(&remote).join("a.bin");
+        let mut size = 0;
+        while size != std::fs::metadata(&saved).unwrap().len() {
+            size = std::fs::metadata(&saved).unwrap().len();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
         std::fs::write(Path::new(&remote).join("a.bin"), vec![7u8; 12 << 20]).unwrap();
-        let (outcome, _) = execute(&session, &marks, &mut planned).await;
+        let (outcome, _) = execute(&session, &marks, &planned).await;
         assert_eq!(outcome.copied, 1, "{outcome:?}");
         assert!(std::fs::read(Path::new(&remote).join("a.bin")).unwrap() == content);
         session.close().await;
@@ -523,8 +531,8 @@ async fn synchronizes_folders() {
         };
         let apply = async |found: &Comparison| {
             let all: Vec<usize> = (0..found.items.len()).collect();
-            for mut plan in sync::plans(found, &all).unwrap() {
-                let (outcome, _) = execute(&session, &marks, &mut plan).await;
+            for plan in sync::plans(found, &all).unwrap() {
+                let (outcome, _) = execute(&session, &marks, &Mutex::new(plan)).await;
                 assert_eq!(outcome.end, End::Done);
                 assert!(outcome.problems.is_empty(), "{:?}", outcome.problems);
             }
@@ -617,6 +625,163 @@ async fn edits_remote_files() {
         assert_eq!(std::fs::read_to_string(&remote).unwrap(), "tres");
         edits.close(id);
         assert!(!copy.exists());
+        session.close().await;
+    }
+}
+
+/// Carpeta con muchos archivos pequeños y alguno grande.
+fn many(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    std::fs::create_dir_all(dir).unwrap();
+    let files: Vec<_> = (0..60)
+        .map(|i| (format!("{i:02}.bin"), noise(if i % 20 == 0 { 3 << 20 } else { 2000 + i })))
+        .collect();
+    for (name, content) in &files {
+        std::fs::write(dir.join(name), content).unwrap();
+    }
+    files
+}
+
+/// Varias conexiones a la vez copian lo mismo que una sola, también si el servidor admite menos.
+#[tokio::test]
+async fn copies_several_files_at_once() {
+    let Some(setup) = setup() else { return };
+    let local = setup.temp.path().join("muchos");
+    let files = many(&local);
+    // El 2125 solo admite dos conexiones: la de navegar y otra.
+    for (protocol, port, expected) in [
+        (Protocol::Ftp, 2121, 4),
+        (Protocol::Ftps, 2123, 4),
+        (Protocol::Sftp, 2222, 4),
+        (Protocol::Ftp, 2125, 1),
+    ] {
+        let session = setup.open(setup.params(protocol, port)).await;
+        session.set_connections(4);
+        let remote = fresh_dir(&session, "varios").await;
+        let back = setup.temp.path().join(format!("varios-{port}"));
+        std::fs::create_dir(&back).unwrap();
+        let marks = setup.marks();
+        let top = setup.temp.path().to_str().unwrap();
+        for request in [
+            request(Direction::Upload, top, "muchos", &remote),
+            request(Direction::Download, &remote, "muchos", back.to_str().unwrap()),
+        ] {
+            let planned = Mutex::new(plan(&session, &marks, &request).await.unwrap());
+            let most = AtomicU64::new(0);
+            let last = Mutex::new(Snapshot::default());
+            let report = |s: Snapshot| {
+                most.fetch_max(s.current.len() as u64, Ordering::Relaxed);
+                *last.lock().unwrap() = s;
+            };
+            let signal = watch::Sender::new(Signal::Run);
+            let outcome = run(&session, &marks, &planned, signal.subscribe(), &report).await;
+            assert_eq!((outcome.end, outcome.copied), (End::Done, 60), "{:?}", outcome.problems);
+            assert_eq!(most.into_inner(), expected, "{protocol:?} {port} {:?}", request.direction);
+            let last = last.into_inner().unwrap();
+            assert_eq!((last.files_done, last.bytes_done), (60, last.bytes_total));
+        }
+        for (name, content) in &files {
+            let copy = std::fs::read(back.join("muchos").join(name)).unwrap();
+            assert!(copy == *content, "{protocol:?} {port}: {name}");
+        }
+        // Se puede seguir navegando después.
+        assert_eq!(names(&session, &format!("{remote}/muchos")).await.len(), 60);
+        session.close().await;
+    }
+}
+
+/// Cancelar con varios archivos en marcha no deja ninguno a medias.
+#[tokio::test]
+async fn cancel_cleans_up_every_connection() {
+    let Some(setup) = setup() else { return };
+    let local = setup.temp.path().join("grandes");
+    std::fs::create_dir_all(&local).unwrap();
+    for i in 0..4 {
+        std::fs::File::create(local.join(format!("{i}.bin"))).unwrap().set_len(200 << 20).unwrap();
+    }
+    for (protocol, port) in ALL {
+        let session = setup.open(setup.params(protocol, port)).await;
+        let remote = fresh_dir(&session, "cancelar-varios").await;
+        let marks = setup.marks();
+        let request = request(Direction::Upload, setup.temp.path().to_str().unwrap(), "grandes", &remote);
+        let planned = Mutex::new(plan(&session, &marks, &request).await.unwrap());
+        let outcome = interrupt(&session, &marks, &planned, 30 << 20, Signal::Cancel).await;
+        assert_eq!((outcome.end, outcome.copied), (End::Cancelled, 0));
+        assert!(names(&session, &format!("{remote}/grandes")).await.is_empty(), "{protocol:?} {port}");
+        session.close().await;
+    }
+}
+
+/// La cola sigue donde estaba tras cerrar el programa, y no guarda la contraseña.
+#[tokio::test]
+async fn keeps_the_queue_between_runs() {
+    let Some(setup) = setup() else { return };
+    let local = setup.temp.path().join("origen");
+    std::fs::create_dir_all(&local).unwrap();
+    let content = noise(80 << 20);
+    std::fs::write(local.join("a.bin"), &content).unwrap();
+    let path = setup.temp.path().join("cola.json");
+    let session = Arc::new(setup.open(setup.params(Protocol::Sftp, 2222)).await);
+    let remote = fresh_dir(&session, "cola").await;
+    let source = local.to_str().unwrap();
+    let wait = async |queue: &Queue, wanted: fn(&JobView) -> bool| {
+        for _ in 0..600 {
+            if queue.list().first().is_some_and(wanted) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{:?}", queue.list());
+    };
+
+    let queue = Queue::open(path.clone(), Arc::new(setup.marks()), Arc::new(|_| {}));
+    let planned = plan(&session, &queue.marks, &request(Direction::Upload, source, "a.bin", &remote)).await;
+    let id = queue.add(1, session.clone(), planned.unwrap(), "a.bin".into(), remote.clone());
+    queue.save().unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "[]", "sin confirmar no se guarda");
+    session.ctx.limits.upload.set(40 << 20);
+    queue.start(id, OnConflict::Overwrite).await.unwrap();
+    wait(&queue, |j| j.progress.as_ref().is_some_and(|p| p.bytes_done > 20 << 20)).await;
+    // Se guarda en marcha, como si el programa se cerrara de golpe.
+    queue.save().unwrap();
+    queue.pause(id);
+    wait(&queue, |j| j.state == State::Paused).await;
+    session.close().await;
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains(PASSWORD) && saved.contains("a.bin"));
+
+    let queue = Queue::open(path.clone(), Arc::new(setup.marks()), Arc::new(|_| {}));
+    let [job] = &queue.list()[..] else { panic!("{:?}", queue.list()) };
+    assert_eq!((job.state, job.label.as_str()), (State::Paused, "a.bin"));
+    let (account, has_session) = queue.account(job.id).unwrap();
+    assert!(!has_session && account.password.is_empty());
+    let ctx = setup.context(ConnectParams { password: PASSWORD.into(), ..account });
+    queue.resume(job.id, Some((0, Arc::new(Session::detached(ctx))))).await.unwrap();
+    wait(&queue, |j| j.state == State::Done).await;
+    assert!(std::fs::read(Path::new(&remote).join("a.bin")).unwrap() == content);
+    queue.save().unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "[]", "lo terminado no se guarda");
+}
+
+/// El límite vale para la suma de las conexiones.
+#[tokio::test]
+async fn respects_the_speed_limit() {
+    let Some(setup) = setup() else { return };
+    let local = setup.temp.path().join("varios");
+    std::fs::create_dir_all(&local).unwrap();
+    for i in 0..3 {
+        std::fs::write(local.join(format!("{i}.bin")), noise(2 << 20)).unwrap();
+    }
+    for (protocol, port) in ALL {
+        let session = setup.open(setup.params(protocol, port)).await;
+        session.ctx.limits.upload.set(3 << 20);
+        let remote = fresh_dir(&session, "limite").await;
+        let start = std::time::Instant::now();
+        let top = setup.temp.path().to_str().unwrap();
+        let (_, outcome, _) =
+            transfer(&setup.marks(), &session, Direction::Upload, top, &["varios"], &remote, OnConflict::Skip).await;
+        assert_eq!(outcome.copied, 3, "{outcome:?}");
+        let seconds = start.elapsed().as_secs_f64();
+        assert!((1.6..4.0).contains(&seconds), "{protocol:?} {port}: {seconds}");
         session.close().await;
     }
 }

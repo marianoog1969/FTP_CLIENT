@@ -1,12 +1,15 @@
-//! Una sesión con un servidor: una conexión para navegar y otra para transferir, de modo que
-//! se pueda seguir navegando mientras se copian archivos.
+//! Una sesión con un servidor: una conexión para navegar y otras para transferir, de modo
+//! que se pueda seguir navegando mientras se copian archivos.
 
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex as StdMutex,
+    },
     time::{Duration, Instant},
 };
 
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::{Mutex, MutexGuard, Semaphore, SemaphorePermit};
 
 use crate::{
     engine::{self, Context, Entry, RemoteClient, STALL_TIMEOUT},
@@ -17,11 +20,13 @@ type Client = Box<dyn RemoteClient>;
 
 /// Tras este tiempo sin usarla se comprueba que la conexión siga viva.
 const IDLE: Duration = Duration::from_secs(15);
+pub const DEFAULT_CONNECTIONS: usize = 3;
+pub const MAX_CONNECTIONS: usize = 8;
 
 pub struct Session {
     pub ctx: Context,
     browse: Mutex<Browse>,
-    transfer: Mutex<Option<Client>>,
+    pool: Pool,
     closed: AtomicBool,
 }
 
@@ -48,49 +53,129 @@ impl BrowseLease<'_> {
     }
 }
 
-/// Conexión reservada para un trabajo de transferencia.
-pub struct TransferLease<'a> {
-    session: &'a Session,
-    own: MutexGuard<'a, Option<Client>>,
-    /// Ocupado solo si el servidor no deja abrir una segunda conexión.
-    shared: Option<MutexGuard<'a, Browse>>,
+/// Conexiones para transferir. Se abren según hacen falta, hasta el máximo elegido o el que admita
+/// el servidor.
+struct Pool {
+    /// Un permiso por conexión. Son justos: quien antes espera, antes pasa.
+    permits: Semaphore,
+    state: StdMutex<PoolState>,
 }
 
-impl TransferLease<'_> {
-    fn slot(&mut self) -> &mut Option<Client> {
-        match self.shared.as_mut() {
-            Some(browse) => &mut browse.client,
-            None => &mut self.own,
+struct PoolState {
+    idle: Vec<(Client, Instant)>,
+    /// Conexiones abiertas, en uso o libres.
+    open: usize,
+    /// Reservas sin devolver.
+    leased: usize,
+    /// Permisos que existen. Bajarlos espera a que se devuelvan los que están en uso.
+    permits: usize,
+    wanted: usize,
+    /// Máximo que ha mostrado admitir el servidor. Se olvida cuando no queda nada en marcha.
+    cap: Option<usize>,
+}
+
+impl PoolState {
+    fn target(&self) -> usize {
+        self.cap.map_or(self.wanted, |cap| cap.min(self.wanted)).max(1)
+    }
+}
+
+impl Pool {
+    fn new(size: usize) -> Self {
+        Self {
+            permits: Semaphore::new(size),
+            state: StdMutex::new(PoolState {
+                idle: Vec::new(),
+                open: 0,
+                leased: 0,
+                permits: size,
+                wanted: size,
+                cap: None,
+            }),
         }
     }
 
-    /// Conexión lista para usarse; la abre si hace falta.
+    fn change(&self, change: impl FnOnce(&mut PoolState)) {
+        let mut state = self.state.lock().unwrap();
+        change(&mut state);
+        let target = state.target();
+        if target > state.permits {
+            self.permits.add_permits(target - state.permits);
+            state.permits = target;
+        } else {
+            state.permits -= self.permits.forget_permits(state.permits - target);
+        }
+    }
+}
+
+/// Conexión reservada para transferir. Si no se devuelve con `keep`, se cierra: una operación
+/// cortada a medias la deja en un estado que no es fiable.
+pub struct TransferLease<'a> {
+    session: &'a Session,
+    own: Option<Client>,
+    /// Ocupado solo si el servidor no deja abrir una segunda conexión.
+    shared: Option<MutexGuard<'a, Browse>>,
+    /// Falta en las reservas urgentes, que no esperan turno.
+    permit: Option<SemaphorePermit<'a>>,
+}
+
+impl TransferLease<'_> {
+    /// La conexión, abriéndola de nuevo si se había descartado.
     pub async fn client(&mut self) -> Result<&mut dyn RemoteClient> {
-        if self.shared.is_none() && self.own.is_none() {
-            match engine::connect(&self.session.ctx).await {
-                Ok(client) => *self.own = Some(client),
-                Err(e) => {
-                    let browse = self.session.browse.lock().await;
-                    if browse.client.is_none() {
-                        return Err(e);
-                    }
-                    (self.session.ctx.log)(
-                        "El servidor no admite otra conexión: se usa la misma para transferir".into(),
-                    );
-                    self.shared = Some(browse);
+        let ctx = &self.session.ctx;
+        let client = match self.shared.as_mut() {
+            Some(browse) => match &mut browse.client {
+                Some(client) => client,
+                empty => empty.insert(engine::connect(ctx).await?),
+            },
+            None => {
+                if self.own.is_none() {
+                    self.own = Some(engine::connect(ctx).await?);
+                    self.session.pool.state.lock().unwrap().open += 1;
                 }
+                self.own.as_mut().expect("se acaba de conectar")
             }
-        }
-        if self.slot().is_none() {
-            let client = engine::connect(&self.session.ctx).await?;
-            *self.slot() = Some(client);
-        }
-        Ok(self.slot().as_mut().expect("se acaba de conectar").as_mut())
+        };
+        Ok(client.as_mut())
     }
 
     /// Descarta la conexión: tras un corte o una cancelación su estado no es fiable.
     pub fn discard(&mut self) {
-        *self.slot() = None;
+        match self.shared.as_mut() {
+            Some(browse) => browse.client = None,
+            None => {
+                if self.own.take().is_some() {
+                    self.session.pool.state.lock().unwrap().open -= 1;
+                }
+            }
+        }
+    }
+
+    /// Devuelve la conexión para que la aproveche otro.
+    pub fn keep(mut self) {
+        if let Some(client) = self.own.take() {
+            self.session.pool.state.lock().unwrap().idle.push((client, Instant::now()));
+        }
+        // Deja la compartida a quien navega.
+        self.shared = None;
+    }
+}
+
+impl Drop for TransferLease<'_> {
+    fn drop(&mut self) {
+        self.discard();
+        let permit = self.permit.take();
+        self.session.pool.change(|p| {
+            p.leased -= 1;
+            if p.leased == 0 {
+                p.cap = None;
+            }
+            // Si sobran permisos, este no pasa a quien espera.
+            if let Some(permit) = permit.filter(|_| p.permits > p.target()) {
+                permit.forget();
+                p.permits -= 1;
+            }
+        });
     }
 }
 
@@ -102,10 +187,25 @@ impl Session {
         let session = Self {
             ctx,
             browse: Mutex::new(Browse { client: Some(client), used: Instant::now() }),
-            transfer: Mutex::new(None),
+            pool: Pool::new(DEFAULT_CONNECTIONS),
             closed: AtomicBool::new(false),
         };
         Ok((session, path, entries))
+    }
+
+    /// Sesión sin nadie navegando, para continuar transferencias. Se cierra sola al acabarlas.
+    pub fn detached(ctx: Context) -> Self {
+        Self {
+            ctx,
+            browse: Mutex::new(Browse { client: None, used: Instant::now() }),
+            pool: Pool::new(DEFAULT_CONNECTIONS),
+            closed: AtomicBool::new(true),
+        }
+    }
+
+    /// Cuántos archivos se copian a la vez.
+    pub fn set_connections(&self, count: usize) {
+        self.pool.change(|p| p.wanted = count.clamp(1, MAX_CONNECTIONS));
     }
 
     /// Reserva la conexión de navegación, reconectando si el servidor la ha cerrado por inactiva.
@@ -147,8 +247,75 @@ impl Session {
         lease.finish(result)
     }
 
+    /// Espera turno para transferir. La conexión puede no estar abierta todavía.
     pub async fn lease(&self) -> TransferLease<'_> {
-        TransferLease { session: self, own: self.transfer.lock().await, shared: None }
+        let permit = self.pool.permits.acquire().await.expect("no se cierra nunca");
+        let mut state = self.pool.state.lock().unwrap();
+        state.leased += 1;
+        // Las que llevan un rato paradas puede haberlas cerrado el servidor.
+        let before = state.idle.len();
+        state.idle.retain(|(_, since)| since.elapsed() < IDLE);
+        state.open -= before - state.idle.len();
+        let own = state.idle.pop().map(|(client, _)| client);
+        TransferLease { session: self, own, shared: None, permit: Some(permit) }
+    }
+
+    /// Reserva sin esperar turno, para limpiar lo que deja una cancelación.
+    pub async fn urgent_lease(&self) -> TransferLease<'_> {
+        self.pool.state.lock().unwrap().leased += 1;
+        let mut lease = TransferLease { session: self, own: None, shared: None, permit: None };
+        if lease.client().await.is_err() {
+            lease.shared = Some(self.browse.lock().await);
+        }
+        lease
+    }
+
+    /// Hay más conexiones en uso de las que tocan.
+    pub fn over_limit(&self) -> bool {
+        let state = self.pool.state.lock().unwrap();
+        state.permits > state.target()
+    }
+
+    /// Reserva una conexión ya abierta. Si el servidor no admite ninguna más se espera a que quede
+    /// libre una de las que hay, y si no hay ninguna se usa la de navegar.
+    pub async fn connected_lease(&self) -> Result<TransferLease<'_>> {
+        loop {
+            let mut lease = self.lease().await;
+            let Err(error) = lease.client().await.map(|_| ()) else { return Ok(lease) };
+            if self.refused() {
+                continue;
+            }
+            let browse = self.browse.lock().await;
+            if browse.client.is_none() {
+                return Err(error);
+            }
+            (self.ctx.log)(
+                "El servidor no admite otra conexión: se usa la misma para transferir".into(),
+            );
+            self.pool.change(|p| p.cap = Some(1));
+            lease.shared = Some(browse);
+            return Ok(lease);
+        }
+    }
+
+    /// Reserva otra conexión para ayudar en un trabajo que ya tiene una, si el servidor la admite.
+    pub async fn extra_lease(&self) -> Option<TransferLease<'_>> {
+        let mut lease = self.lease().await;
+        if lease.client().await.is_err() {
+            self.refused();
+            return None;
+        }
+        Some(lease)
+    }
+
+    /// No se ha podido abrir otra conexión. Si ya hay alguna, se toma como el máximo del servidor.
+    fn refused(&self) -> bool {
+        let open = self.pool.state.lock().unwrap().open;
+        if open > 0 {
+            (self.ctx.log)(format!("El servidor no admite más conexiones: se transfiere con {open}"));
+            self.pool.change(|p| p.cap = Some(open));
+        }
+        open > 0
     }
 
     pub async fn close(&self) {
@@ -163,8 +330,12 @@ impl Session {
             return;
         }
         let browse = self.browse.try_lock().ok().and_then(|mut b| b.client.take());
-        let transfer = self.transfer.try_lock().ok().and_then(|mut t| t.take());
-        for mut client in [browse, transfer].into_iter().flatten() {
+        let idle = {
+            let mut state = self.pool.state.lock().unwrap();
+            state.open -= state.idle.len();
+            std::mem::take(&mut state.idle)
+        };
+        for mut client in browse.into_iter().chain(idle.into_iter().map(|(client, _)| client)) {
             client.quit().await;
         }
     }

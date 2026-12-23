@@ -21,6 +21,7 @@ use tokio::{
 
 use crate::{
     error::{local_error, AppError, Result},
+    limits::{Limiter, Limits},
     trust::TrustStore,
 };
 
@@ -39,18 +40,32 @@ pub enum Protocol {
     Ftp,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectParams {
     pub protocol: Protocol,
     pub host: String,
     pub port: u16,
     pub user: String,
-    #[serde(default)]
+    /// Nunca se escribe en el disco.
+    #[serde(default, skip_serializing)]
     pub password: String,
     /// Clave privada para SFTP. Si se indica, `password` es su frase de paso.
     #[serde(default)]
     pub key_file: Option<String>,
+}
+
+impl ConnectParams {
+    /// Identifica al servidor en el almacén de confianza.
+    pub fn trust_key(&self) -> String {
+        let scheme = if self.protocol == Protocol::Sftp { "ssh" } else { "tls" };
+        format!("{scheme}://{}:{}", self.host.to_lowercase(), self.port)
+    }
+
+    /// Identifica la cuenta: el mismo servidor puede mostrar otros archivos a otro usuario.
+    pub fn server_key(&self) -> String {
+        format!("{} {}", self.trust_key(), self.user)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -122,6 +137,7 @@ pub struct Context {
     pub params: ConnectParams,
     pub trust: Arc<TrustStore>,
     pub log: Arc<dyn Fn(String) + Send + Sync>,
+    pub limits: Arc<Limits>,
     /// El servidor no usa UTF-8 en los nombres (solo FTP).
     legacy_names: Arc<AtomicBool>,
 }
@@ -132,7 +148,7 @@ impl Context {
         trust: Arc<TrustStore>,
         log: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Self {
-        Self { params, trust, log, legacy_names: Arc::default() }
+        Self { params, trust, log, limits: Arc::default(), legacy_names: Arc::default() }
     }
 
     fn log(&self, line: impl Into<String>) {
@@ -143,15 +159,12 @@ impl Context {
         self.legacy_names.load(Ordering::Relaxed)
     }
 
-    /// Identifica al servidor en el almacén de confianza.
     pub fn trust_key(&self) -> String {
-        let scheme = if self.params.protocol == Protocol::Sftp { "ssh" } else { "tls" };
-        format!("{scheme}://{}:{}", self.params.host.to_lowercase(), self.params.port)
+        self.params.trust_key()
     }
 
-    /// Identifica la cuenta: el mismo servidor puede mostrar otros archivos a otro usuario.
     pub fn server_key(&self) -> String {
-        format!("{} {}", self.trust_key(), self.params.user)
+        self.params.server_key()
     }
 }
 
@@ -201,7 +214,12 @@ enum CopyError {
     Write(std::io::Error),
 }
 
-async fn copy<R, W>(from: &mut R, to: &mut W, progress: Progress<'_>) -> std::result::Result<u64, CopyError>
+async fn copy<R, W>(
+    from: &mut R,
+    to: &mut W,
+    limiter: Option<&Limiter>,
+    progress: Progress<'_>,
+) -> std::result::Result<u64, CopyError>
 where
     R: AsyncRead + Unpin + ?Sized,
     W: AsyncWrite + Unpin + ?Sized,
@@ -210,12 +228,16 @@ where
     let mut buffer = vec![0u8; 256 * 1024];
     let mut total = 0;
     loop {
-        let read = tokio::time::timeout(STALL_TIMEOUT, from.read(&mut buffer))
+        let chunk = limiter.map_or(buffer.len(), |l| l.chunk(buffer.len()));
+        let read = tokio::time::timeout(STALL_TIMEOUT, from.read(&mut buffer[..chunk]))
             .await
             .unwrap_or_else(|_| Err(stalled()))
             .map_err(CopyError::Read)?;
         if read == 0 {
             return Ok(total);
+        }
+        if let Some(limiter) = limiter {
+            limiter.take(read).await;
         }
         tokio::time::timeout(STALL_TIMEOUT, to.write_all(&buffer[..read]))
             .await

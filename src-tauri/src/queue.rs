@@ -1,24 +1,29 @@
-//! Cola de transferencias. Cada sesión copia un trabajo cada vez, por orden de llegada.
+//! Cola de transferencias. Los trabajos de una sesión se reparten sus conexiones por orden de
+//! llegada. Lo que no se ha terminado se guarda, para continuarlo al volver a abrir el programa.
 
 use std::{
     collections::BTreeMap,
+    path::PathBuf,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
+    time::{Duration, Instant},
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::{
+    engine::ConnectParams,
     error::{AppError, Result},
     marks::Marks,
     session::Session,
+    store,
     transfer::{self, Direction, End, OnConflict, Plan, Signal, Snapshot},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum State {
     Waiting,
@@ -31,7 +36,7 @@ pub enum State {
 }
 
 /// Lo que la interfaz muestra de un trabajo.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JobView {
     pub id: u64,
@@ -52,11 +57,25 @@ pub struct JobView {
 }
 
 struct Job {
-    session: Mutex<Arc<Session>>,
+    /// Falta en los trabajos de otro día que aún no se han reanudado.
+    session: Mutex<Option<Arc<Session>>>,
+    account: ConnectParams,
+    plan: Mutex<Plan>,
     /// Bloqueado mientras se ejecuta.
-    plan: tokio::sync::Mutex<Plan>,
+    running: tokio::sync::Mutex<()>,
+    /// Ya se ha confirmado y está en la lista.
+    listed: AtomicBool,
     signal: watch::Sender<Signal>,
     view: Mutex<JobView>,
+}
+
+/// Un trabajo tal como se guarda.
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    /// Sin contraseña.
+    account: ConnectParams,
+    view: JobView,
+    plan: Plan,
 }
 
 type Emit = Arc<dyn Fn(JobView) + Send + Sync>;
@@ -66,11 +85,81 @@ pub struct Queue {
     jobs: Mutex<BTreeMap<u64, Arc<Job>>>,
     next: AtomicU64,
     emit: Emit,
+    path: PathBuf,
+    /// Hay cambios sin guardar.
+    dirty: Arc<AtomicBool>,
+    saving: Mutex<()>,
 }
 
+const SAVE_EVERY: Duration = Duration::from_secs(5);
+
 impl Queue {
-    pub fn new(marks: Arc<Marks>, emit: Emit) -> Self {
-        Self { marks, jobs: Mutex::default(), next: AtomicU64::new(1), emit }
+    /// Recupera de `path` lo que quedó sin terminar la última vez, en pausa.
+    pub fn open(path: PathBuf, marks: Arc<Marks>, emit: Emit) -> Self {
+        let saved: Vec<Saved> = store::load(&path).unwrap_or_default();
+        let dirty = Arc::new(AtomicBool::new(false));
+        let flag = dirty.clone();
+        let emit: Emit = Arc::new(move |view| {
+            flag.store(true, Ordering::Relaxed);
+            emit(view);
+        });
+        let mut jobs = BTreeMap::new();
+        for (id, Saved { account, mut view, plan }) in (1..).zip(saved) {
+            view.id = id;
+            // Las pestañas de entonces ya no existen.
+            view.tab = 0;
+            let job = Job {
+                session: Mutex::default(),
+                account,
+                plan: Mutex::new(plan),
+                running: tokio::sync::Mutex::default(),
+                listed: AtomicBool::new(true),
+                signal: watch::Sender::new(Signal::Run),
+                view: Mutex::new(view),
+            };
+            jobs.insert(id, Arc::new(job));
+        }
+        let next = AtomicU64::new(jobs.len() as u64 + 1);
+        Self { marks, jobs: Mutex::new(jobs), next, emit, path, dirty, saving: Mutex::default() }
+    }
+
+    /// Lo que hay en la lista, por orden de llegada.
+    pub fn list(&self) -> Vec<JobView> {
+        let jobs = self.jobs.lock().unwrap();
+        let listed = jobs.values().filter(|j| j.listed.load(Ordering::Relaxed));
+        listed.map(|j| j.view.lock().unwrap().clone()).collect()
+    }
+
+    /// Guarda lo que quede por terminar.
+    pub fn save(&self) -> Result<()> {
+        let _saving = self.saving.lock().unwrap();
+        self.dirty.store(false, Ordering::Relaxed);
+        let jobs: Vec<Arc<Job>> = self.jobs.lock().unwrap().values().cloned().collect();
+        let saved: Vec<Saved> = jobs.iter().filter_map(|j| j.to_save()).collect();
+        store::save_compact(&self.path, &saved)
+    }
+
+    /// Va guardando los cambios, por si el programa se cierra de golpe.
+    pub async fn autosave(self: Arc<Self>) {
+        let mut pause = SAVE_EVERY;
+        loop {
+            tokio::time::sleep(pause).await;
+            if !self.dirty.load(Ordering::Relaxed) {
+                continue;
+            }
+            let queue = self.clone();
+            let start = Instant::now();
+            let _ = tokio::task::spawn_blocking(move || queue.save()).await;
+            // Una cola enorme se guarda más de tarde en tarde.
+            pause = SAVE_EVERY.max(start.elapsed() * 50);
+        }
+    }
+
+    /// Cuenta con la que se conecta un trabajo, y si ya tiene sesión.
+    pub fn account(&self, id: u64) -> Result<(ConnectParams, bool)> {
+        let job = self.job(id)?;
+        let has_session = job.session.lock().unwrap().is_some();
+        Ok((job.account.clone(), has_session))
     }
 
     /// Guarda un trabajo a la espera de `start`.
@@ -91,9 +180,14 @@ impl Queue {
             problems: Vec::new(),
             error: None,
         };
+        let mut account = session.ctx.params.clone();
+        account.password.clear();
         let job = Job {
-            session: Mutex::new(session),
-            plan: tokio::sync::Mutex::new(plan),
+            session: Mutex::new(Some(session)),
+            account,
+            plan: Mutex::new(plan),
+            running: tokio::sync::Mutex::default(),
+            listed: AtomicBool::new(false),
             signal: watch::Sender::new(Signal::Run),
             view: Mutex::new(view),
         };
@@ -108,15 +202,20 @@ impl Queue {
 
     pub async fn start(&self, id: u64, on_conflict: OnConflict) -> Result<()> {
         let job = self.job(id)?;
-        job.plan.lock().await.resolve(on_conflict);
+        job.plan.lock().unwrap().resolve(on_conflict);
+        job.listed.store(true, Ordering::Relaxed);
         self.launch(job);
         Ok(())
     }
 
-    /// Continúa un trabajo pausado o reintenta lo que falló. `current` es la conexión que la
-    /// pestaña tenga ahora: si es de la misma cuenta, se aprovecha.
-    pub async fn resume(&self, id: u64, current: Option<Arc<Session>>) -> Result<()> {
+    /// Continúa un trabajo pausado o reintenta lo que falló. `current` es una conexión abierta con
+    /// la misma cuenta y su pestaña; sin ella sigue con la que tuviera.
+    pub async fn resume(&self, id: u64, current: Option<(u64, Arc<Session>)>) -> Result<()> {
         let job = self.job(id)?;
+        if let Some((tab, session)) = current {
+            job.view.lock().unwrap().tab = tab;
+            *job.session.lock().unwrap() = Some(session);
+        }
         {
             let mut view = job.view.lock().unwrap();
             let resumable = matches!(view.state, State::Paused | State::Failed)
@@ -126,13 +225,9 @@ impl Queue {
             }
             view.state = State::Waiting;
         }
-        if let Some(current) = current {
-            let mut session = job.session.lock().unwrap();
-            if current.ctx.server_key() == session.ctx.server_key() {
-                *session = current;
-            }
-        }
-        job.plan.lock().await.retry();
+        // Tras una pausa puede seguir cerrándose.
+        drop(job.running.lock().await);
+        job.plan.lock().unwrap().retry();
         job.signal.send_replace(Signal::Run);
         self.launch(job);
         Ok(())
@@ -144,8 +239,15 @@ impl Queue {
         }
     }
 
-    pub fn cancel(&self, id: u64) {
+    /// `current`, como en `resume`, sirve para limpiar lo que haya quedado en el servidor.
+    pub fn cancel(&self, id: u64, current: Option<Arc<Session>>) {
         let Ok(job) = self.job(id) else { return };
+        {
+            let mut session = job.session.lock().unwrap();
+            if session.is_none() {
+                *session = current;
+            }
+        }
         let state = job.view.lock().unwrap().state;
         match state {
             State::Waiting | State::Running => job.stop(Signal::Cancel),
@@ -162,12 +264,13 @@ impl Queue {
     /// Descarta un trabajo que no llegó a empezar o quita de la lista uno terminado.
     pub fn remove(&self, id: u64) {
         self.jobs.lock().unwrap().remove(&id);
+        self.dirty.store(true, Ordering::Relaxed);
     }
 
     /// Pausa todo lo que use una sesión que se va a cerrar.
     pub fn pause_session(&self, session: &Arc<Session>) {
         for job in self.jobs.lock().unwrap().values() {
-            if Arc::ptr_eq(&job.session.lock().unwrap(), session) {
+            if job.session.lock().unwrap().as_ref().is_some_and(|s| Arc::ptr_eq(s, session)) {
                 job.stop(Signal::Pause);
             }
         }
@@ -175,14 +278,19 @@ impl Queue {
 
     fn launch(&self, job: Arc<Job>) {
         let (marks, emit) = (self.marks.clone(), self.emit.clone());
+        let Some(session) = job.session.lock().unwrap().clone() else {
+            // Solo se llega aquí al cancelar algo de otro día sin conexión con su servidor.
+            let problems = transfer::abandon(&marks, &job.plan, &job.account.server_key());
+            emit(job.update(|v| (v.state, v.error, v.problems) = (State::Cancelled, None, problems)));
+            return;
+        };
         emit(job.update(|v| {
             v.state = State::Waiting;
             v.error = None;
             v.problems.clear();
         }));
         tokio::spawn(async move {
-            let mut plan = job.plan.lock().await;
-            let session = job.session.lock().unwrap().clone();
+            let running = job.running.lock().await;
             let report = |snapshot: Snapshot| {
                 emit(job.update(|v| {
                     v.state = State::Running;
@@ -190,8 +298,8 @@ impl Queue {
                 }))
             };
             let outcome =
-                transfer::run(&session, &marks, &mut plan, job.signal.subscribe(), &report).await;
-            drop(plan);
+                transfer::run(&session, &marks, &job.plan, job.signal.subscribe(), &report).await;
+            drop(running);
             session.release().await;
             emit(job.update(|v| {
                 v.copied = outcome.copied;
@@ -210,6 +318,23 @@ impl Queue {
 }
 
 impl Job {
+    /// Los que están en marcha se guardan en pausa.
+    fn to_save(&self) -> Option<Saved> {
+        if !self.listed.load(Ordering::Relaxed) || *self.signal.borrow() == Signal::Cancel {
+            return None;
+        }
+        let mut view = self.view.lock().unwrap().clone();
+        view.state = match view.state {
+            State::Waiting | State::Running | State::Paused => State::Paused,
+            state => state,
+        };
+        if let Some(progress) = &mut view.progress {
+            (progress.speed, progress.notice) = (None, None);
+        }
+        let plan = self.plan.lock().unwrap().to_keep()?;
+        Some(Saved { account: self.account.clone(), view, plan })
+    }
+
     fn update(&self, change: impl FnOnce(&mut JobView)) -> JobView {
         let mut view = self.view.lock().unwrap();
         change(&mut view);

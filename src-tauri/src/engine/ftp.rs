@@ -26,10 +26,14 @@ use super::{
     upload_error, Context, CopyError, Entry, EntryKind, Progress, Protocol, RemoteClient, Stat,
     CONNECT_TIMEOUT, STALL_TIMEOUT,
 };
-use crate::error::{local_error, AppError, Result, TrustSubject};
+use crate::{
+    error::{local_error, AppError, Result, TrustSubject},
+    limits::Limits,
+};
 
 pub struct FtpClient {
     stream: AsyncRustlsFtpStream,
+    limits: Arc<Limits>,
     has_mlsd: bool,
     /// Órdenes con las que probar a fijar la fecha de un archivo.
     set_time: &'static [&'static str],
@@ -132,7 +136,7 @@ impl FtpClient {
         ctx.log("Sesión iniciada");
         // MDTM con fecha no es estándar, pero vsftpd y otros solo entienden esa forma.
         let set_time: &[&str] = if has("MFMT") { &["MFMT"] } else { &["MDTM"] };
-        Ok(Self { stream, has_mlsd, set_time })
+        Ok(Self { stream, limits: ctx.limits.clone(), has_mlsd, set_time })
     }
 
     async fn read_listing(&mut self) -> Result<Vec<Entry>> {
@@ -301,7 +305,7 @@ impl RemoteClient for FtpClient {
         self.stream.resume_transfer(offset as usize).await.map_err(ftp_error)?;
         let mut data = self.stream.retr_as_stream(path).await.map_err(resume_error)?;
         let mut tail = Vec::new();
-        match copy(&mut data, &mut tail, &|_| {}).await {
+        match copy(&mut data, &mut tail, None, &|_| {}).await {
             Err(CopyError::Read(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
             Err(CopyError::Read(e) | CopyError::Write(e)) => return Err(network_error(e)),
             Ok(_) => {}
@@ -329,7 +333,7 @@ impl RemoteClient for FtpClient {
             received.fetch_add(n, Ordering::Relaxed);
             progress(n);
         };
-        match copy(&mut data, &mut file, &count).await {
+        match copy(&mut data, &mut file, Some(&self.limits.download), &count).await {
             Ok(_) => {}
             // Bastantes servidores FTPS cierran sin despedirse. La respuesta final y el
             // tamaño dicen si el archivo ha llegado entero.
@@ -362,7 +366,7 @@ impl RemoteClient for FtpClient {
         }
         let to_error = if offset > 0 { resume_error } else { ftp_error };
         let mut data = self.stream.put_with_stream(remote).await.map_err(to_error)?;
-        match copy(&mut file, &mut data, progress).await {
+        match copy(&mut file, &mut data, Some(&self.limits.upload), progress).await {
             Ok(total) => {
                 with_stall(data.finish()).await?;
                 let total = offset + total;

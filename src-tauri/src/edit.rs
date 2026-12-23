@@ -237,7 +237,7 @@ async fn send(
 pub fn launch(path: &Path, editor: Option<&str>) -> Result<()> {
     let extension = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
     if DOCUMENTS.contains(&extension.as_str()) {
-        return open_document(path);
+        return show(path);
     }
     let editor = editor.filter(|e| !e.is_empty()).unwrap_or("notepad.exe");
     std::process::Command::new(editor)
@@ -247,8 +247,9 @@ pub fn launch(path: &Path, editor: Option<&str>) -> Result<()> {
         .map_err(|e| AppError::other(format!("No se puede abrir el editor {editor}: {e}")))
 }
 
+/// Lo abre con el programa que Windows tenga asociado.
 #[cfg(windows)]
-fn open_document(path: &Path) -> Result<()> {
+pub fn show(path: &Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
     let file: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
@@ -261,12 +262,12 @@ fn open_document(path: &Path) -> Result<()> {
     if code as isize > 32 {
         Ok(())
     } else {
-        Err(AppError::other("Windows no tiene ningún programa para abrir este tipo de archivo."))
+        Err(AppError::other("Windows no tiene ningún programa para abrirlo."))
     }
 }
 
 #[cfg(not(windows))]
-fn open_document(path: &Path) -> Result<()> {
+pub fn show(path: &Path) -> Result<()> {
     std::process::Command::new("xdg-open")
         .arg(path)
         .spawn()

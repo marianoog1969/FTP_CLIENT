@@ -4,8 +4,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Activity, type Draft } from "./Activity";
 import { api, errorText, isOpen, type Edit, type Job } from "./api";
 import { ConfirmDialog, ProblemsDialog } from "./Dialogs";
+import { AboutDialog, ManualDialog } from "./Help";
 import { count } from "./format";
 import { Icon } from "./Icon";
+import { Menu } from "./Menu";
+import { SettingsDialog } from "./SettingsDialog";
+import { newVersion } from "./updates";
 import { REMOTE_CHANGED, Workspace, type TabInfo } from "./Workspace";
 
 type Dialog =
@@ -13,10 +17,17 @@ type Dialog =
   | { type: "closeEdit"; edit: Edit }
   | { type: "closeTab"; tab: number; jobs: number }
   | { type: "exit"; jobs: number; edits: number }
-  | { type: "problem"; title: string; text: string }
+  | { type: "problem"; title: string; problems: string[] }
+  | { type: "settings" }
+  | { type: "manual" }
+  | { type: "about" }
   | null;
 
 const EDITOR = "editor";
+/** «no» si no se quiere saber de versiones nuevas. */
+const NOTIFY = "avisar-versiones";
+/** Última versión nueva cuyo aviso se ha cerrado. */
+const SEEN = "version-vista";
 
 export function App() {
   const [tabs, setTabs] = useState<number[]>([1]);
@@ -30,6 +41,11 @@ export function App() {
   const [dialog, setDialog] = useState<Dialog>(null);
   // Ediciones cuyo aviso se ha cerrado; vuelve a salir si se guarda otra vez.
   const [dismissed, setDismissed] = useState<ReadonlySet<number>>(new Set());
+
+  const [notify, setNotify] = useState(() => localStorage.getItem(NOTIFY) !== "no");
+  const [update, setUpdate] = useState<string | null>(null);
+  const [help, setHelp] = useState<{ x: number; y: number } | null>(null);
+  const closeHelp = useCallback(() => setHelp(null), []);
 
   const nextTab = useRef(2);
   const latest = useRef({ tabs, info, jobs, edits, dialog });
@@ -72,10 +88,29 @@ export function App() {
     return () => stops.forEach((stop) => void stop.then((f) => f()));
   }, [addLog]);
 
-  // Antes de salir se avisa si queda algo a medias.
+  // Lo que quedó sin terminar la última vez.
+  useEffect(() => {
+    void api.listTransfers().then((saved) =>
+      setJobs((all) => [...all, ...saved.reverse().filter((j) => !all.some((o) => o.id === j.id))]),
+    );
+  }, []);
+
+  useEffect(() => {
+    if (!notify) return;
+    void api
+      .about()
+      .then(({ version }) => newVersion(version))
+      .then((found) => found !== localStorage.getItem(SEEN) && setUpdate(found))
+      // Sin internet no hay nada que avisar.
+      .catch(() => {});
+  }, [notify]);
+
+  // Antes de salir se avisa si queda algo a medias. Lo que está en pausa ya se dejó a propósito.
   useEffect(() => {
     const stop = getCurrentWindow().onCloseRequested((event) => {
-      const jobs = latest.current.jobs.filter(isOpen).length;
+      const jobs = latest.current.jobs.filter(
+        (j) => j.state === "running" || j.state === "waiting",
+      ).length;
       const edits = latest.current.edits.filter((e) => e.changed).length;
       if (jobs + edits === 0) return;
       event.preventDefault();
@@ -114,6 +149,11 @@ export function App() {
 
   useEffect(() => {
     const keys = (e: KeyboardEvent) => {
+      if (e.key === "F1") {
+        e.preventDefault();
+        if (!document.querySelector("dialog[open]")) setDialog({ type: "manual" });
+        return;
+      }
       if (!e.ctrlKey || e.altKey || document.querySelector("dialog[open]")) return;
       const { tabs } = latest.current;
       if (e.key === "t") addTab();
@@ -138,7 +178,17 @@ export function App() {
         window.dispatchEvent(new CustomEvent(REMOTE_CHANGED, { detail: edit.tab }));
       }
     } catch (e) {
-      setDialog({ type: "problem", title: `No se ha podido subir ${edit.name}`, text: errorText(e) });
+      setDialog({ type: "problem", title: `No se ha podido subir ${edit.name}`, problems: [errorText(e)] });
+    }
+  };
+
+  const resume = async (wanted: Job[]) => {
+    const problems = new Set<string>();
+    for (const job of wanted) {
+      await api.resume(job.tab, job.id).catch((e: unknown) => problems.add(errorText(e)));
+    }
+    if (problems.size > 0) {
+      setDialog({ type: "problem", title: "No se ha podido reanudar", problems: [...problems] });
     }
   };
 
@@ -196,9 +246,64 @@ export function App() {
         >
           <Icon name="add" />
         </button>
+        <span className="gap" />
+        <button
+          type="button"
+          className="tool"
+          title="Ajustes"
+          aria-label="Ajustes"
+          onClick={() => setDialog({ type: "settings" })}
+        >
+          <Icon name="settings" />
+        </button>
+        <button
+          type="button"
+          className="tool"
+          title="Ayuda"
+          aria-label="Ayuda"
+          aria-haspopup="menu"
+          onClick={(e) => {
+            const box = e.currentTarget.getBoundingClientRect();
+            setHelp({ x: box.right - 190, y: box.bottom + 4 });
+          }}
+        >
+          <Icon name="help" />
+        </button>
       </nav>
+      {help && (
+        <Menu
+          x={help.x}
+          y={help.y}
+          groups={[
+            [
+              { label: "Manual", keys: "F1", run: () => setDialog({ type: "manual" }) },
+              { label: "Acerca de", run: () => setDialog({ type: "about" }) },
+            ],
+          ]}
+          onClose={closeHelp}
+        />
+      )}
 
       <div className="stage">
+        {update && (
+          <div className="notice bar" role="status">
+            <span>
+              Hay una versión nueva del programa: <strong>{update}</strong>.
+            </span>
+            <button type="button" className="primary" onClick={() => void api.openDownloads()}>
+              Ver la descarga
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                localStorage.setItem(SEEN, update);
+                setUpdate(null);
+              }}
+            >
+              No avisar de esta
+            </button>
+          </div>
+        )}
         {notices.map((edit) => (
           <div key={edit.id} className="notice bar" role="status">
             <span>
@@ -241,6 +346,7 @@ export function App() {
           localStorage.setItem(EDITOR, path);
         }}
         onClear={clearJobs}
+        onResume={(wanted) => void resume(wanted)}
         onUploadEdit={(edit) => void uploadEdit(edit)}
         onCloseEdit={closeEdit}
       />
@@ -293,8 +399,8 @@ export function App() {
         >
           {dialog.jobs > 0 && (
             <p>
-              {count(dialog.jobs, "transferencia queda", "transferencias quedan")} sin terminar. Si
-              vuelves a empezarla otro día, los archivos grandes continuarán donde estaban.
+              {count(dialog.jobs, "transferencia queda", "transferencias quedan")} sin terminar. Al
+              volver a abrir el programa podrás reanudar lo que falte.
             </p>
           )}
           {dialog.edits > 0 && (
@@ -303,8 +409,21 @@ export function App() {
         </ConfirmDialog>
       )}
       {dialog?.type === "problem" && (
-        <ProblemsDialog title={dialog.title} problems={[dialog.text]} onClose={close} />
+        <ProblemsDialog title={dialog.title} problems={dialog.problems} onClose={close} />
       )}
+      {dialog?.type === "settings" && (
+        <SettingsDialog
+          notify={notify}
+          onNotify={(wanted) => {
+            setNotify(wanted);
+            localStorage.setItem(NOTIFY, wanted ? "si" : "no");
+            if (!wanted) setUpdate(null);
+          }}
+          onClose={close}
+        />
+      )}
+      {dialog?.type === "manual" && <ManualDialog onClose={close} />}
+      {dialog?.type === "about" && <AboutDialog onClose={close} />}
     </div>
   );
 }

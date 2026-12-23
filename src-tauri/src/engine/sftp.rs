@@ -18,11 +18,15 @@ use super::{
     copy, download_error, join, network_error, open_partial, open_source, open_tcp, permission_text,
     upload_error, Context, CopyError, Entry, EntryKind, Progress, RemoteClient, Stat, STALL_TIMEOUT,
 };
-use crate::error::{local_error, AppError, Result, TrustSubject};
+use crate::{
+    error::{local_error, AppError, Result, TrustSubject},
+    limits::Limits,
+};
 
 pub struct SftpClient {
     ssh: Handle<HostKeyCheck>,
     sftp: SftpSession,
+    limits: Arc<Limits>,
 }
 
 /// Error del manejador de russh: transporta el rechazo de la clave hasta `connect`.
@@ -95,7 +99,7 @@ impl SftpClient {
             AppError::other("La sesión SSH funciona, pero el servidor no ofrece SFTP a este usuario.")
         })?;
         sftp.set_timeout(STALL_TIMEOUT.as_secs());
-        Ok(Self { ssh, sftp })
+        Ok(Self { ssh, sftp, limits: ctx.limits.clone() })
     }
 
     /// Los enlaces se resuelven para saber si llevan a una carpeta.
@@ -268,7 +272,7 @@ impl RemoteClient for SftpClient {
         let mut source = self.sftp.open(path).await.map_err(|e| sftp_error(path, e))?;
         source.seek(std::io::SeekFrom::Start(offset)).await.map_err(network_error)?;
         let mut tail = Vec::new();
-        copy(&mut source, &mut tail, &|_| {})
+        copy(&mut source, &mut tail, None, &|_| {})
             .await
             .map_err(|(CopyError::Read(e) | CopyError::Write(e))| network_error(e))?;
         let _ = source.close().await;
@@ -287,7 +291,7 @@ impl RemoteClient for SftpClient {
             source.seek(std::io::SeekFrom::Start(offset)).await.map_err(network_error)?;
         }
         let mut file = open_partial(local, offset).await?;
-        let total = copy(&mut source, &mut file, progress)
+        let total = copy(&mut source, &mut file, Some(&self.limits.download), progress)
             .await
             .map_err(|e| download_error(local, e))?;
         file.flush().await.map_err(|e| local_error(local, e))?;
@@ -312,7 +316,7 @@ impl RemoteClient for SftpClient {
         if offset > 0 {
             target.seek(std::io::SeekFrom::Start(offset)).await.map_err(network_error)?;
         }
-        let total = copy(&mut file, &mut target, progress)
+        let total = copy(&mut file, &mut target, Some(&self.limits.upload), progress)
             .await
             .map_err(|e| upload_error(local, e))?;
         // Cerrar espera a que el servidor confirme todas las escrituras.
