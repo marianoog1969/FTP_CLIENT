@@ -268,6 +268,51 @@ export function ManualDialog({ onClose }: { onClose: () => void }) {
   );
 }
 
+export function UpdateDialog(props: { version: string; onClose: (silence: boolean) => void }) {
+  const [silence, setSilence] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [current, setCurrent] = useState("");
+
+  useEffect(() => {
+    void api.about().then((about) => setCurrent(about.version));
+  }, []);
+
+  const download = async () => {
+    try {
+      await api.openDownloads();
+      props.onClose(silence);
+    } catch (e) {
+      setError(errorText(e));
+    }
+  };
+
+  return (
+    <Modal title="Hay una versión nueva" onClose={() => props.onClose(silence)}>
+      <p>
+        Ya puedes descargar la versión <strong>{props.version}</strong>. Ahora usas la {current}.
+      </p>
+      <p>Tus sitios, contraseñas y ajustes se conservan al cambiar de versión.</p>
+      <label className="check">
+        <input type="checkbox" checked={silence} onChange={(e) => setSilence(e.target.checked)} />
+        No volver a mostrar este mensaje para esta versión
+      </label>
+      {error && (
+        <p className="notice error" role="alert">
+          {error}
+        </p>
+      )}
+      <div className="actions">
+        <button type="button" onClick={() => props.onClose(silence)}>
+          Ahora no
+        </button>
+        <button type="button" className="primary" autoFocus onClick={() => void download()}>
+          Ver la descarga
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
 export function AboutDialog({ onClose }: { onClose: () => void }) {
   const [about, setAbout] = useState<About | null>(null);
   const [status, setStatus] = useState<string | null>(null);

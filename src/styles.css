@@ -74,6 +74,8 @@ button.link { border: 0; background: none; height: auto; padding: 0; text-decora
 .session-tabs > .tool { height: 34px; color: var(--chrome-text); }
 .session-tabs > .tool:hover:not(:disabled) { background: rgb(255 255 255 / 0.12); }
 .session-tabs > .gap { flex: 1; }
+.session-tabs > .new-version { flex: none; align-self: center; height: 26px; margin: 0 6px 6px; color: #1c2742; background: #ffcf70; font-weight: 600; }
+.session-tabs > .new-version:hover { background: #ffdc94; }
 .session-tab { display: flex; align-items: center; height: 34px; min-width: 0; max-width: 230px; border-radius: 8px 8px 0 0; color: var(--chrome-text); }
 .session-tab:hover { background: rgb(255 255 255 / 0.1); }
 .session-tab .session-name { display: block; flex: 1; height: 34px; min-width: 0; padding: 0 12px; overflow: hidden; text-overflow: ellipsis; }

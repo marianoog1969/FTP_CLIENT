@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Activity, type Draft } from "./Activity";
 import { api, errorText, isOpen, type Edit, type Job } from "./api";
 import { ConfirmDialog, ProblemsDialog } from "./Dialogs";
-import { AboutDialog, ManualDialog } from "./Help";
+import { AboutDialog, ManualDialog, UpdateDialog } from "./Help";
 import { count } from "./format";
 import { Icon } from "./Icon";
 import { Menu } from "./Menu";
@@ -26,7 +26,7 @@ type Dialog =
 const EDITOR = "editor";
 /** «no» si no se quiere saber de versiones nuevas. */
 const NOTIFY = "avisar-versiones";
-/** Última versión nueva cuyo aviso se ha cerrado. */
+/** Versión de la que no se quiere otro mensaje. Arriba se sigue viendo que existe. */
 const SEEN = "version-vista";
 
 export function App() {
@@ -44,6 +44,7 @@ export function App() {
 
   const [notify, setNotify] = useState(() => localStorage.getItem(NOTIFY) !== "no");
   const [update, setUpdate] = useState<string | null>(null);
+  const [announcing, setAnnouncing] = useState(false);
   const [help, setHelp] = useState<{ x: number; y: number } | null>(null);
   const closeHelp = useCallback(() => setHelp(null), []);
 
@@ -100,7 +101,10 @@ export function App() {
     void api
       .about()
       .then(({ version }) => newVersion(version))
-      .then((found) => found !== localStorage.getItem(SEEN) && setUpdate(found))
+      .then((found) => {
+        setUpdate(found);
+        setAnnouncing(found !== null && found !== localStorage.getItem(SEEN));
+      })
       // Sin internet no hay nada que avisar.
       .catch(() => {});
   }, [notify]);
@@ -247,6 +251,12 @@ export function App() {
           <Icon name="add" />
         </button>
         <span className="gap" />
+        {update && (
+          <button type="button" className="new-version" onClick={() => setAnnouncing(true)}>
+            <Icon name="downloads" />
+            Versión {update} disponible
+          </button>
+        )}
         <button
           type="button"
           className="tool"
@@ -285,25 +295,6 @@ export function App() {
       )}
 
       <div className="stage">
-        {update && (
-          <div className="notice bar" role="status">
-            <span>
-              Hay una versión nueva del programa: <strong>{update}</strong>.
-            </span>
-            <button type="button" className="primary" onClick={() => void api.openDownloads()}>
-              Ver la descarga
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                localStorage.setItem(SEEN, update);
-                setUpdate(null);
-              }}
-            >
-              No avisar de esta
-            </button>
-          </div>
-        )}
         {notices.map((edit) => (
           <div key={edit.id} className="notice bar" role="status">
             <span>
@@ -420,6 +411,15 @@ export function App() {
             if (!wanted) setUpdate(null);
           }}
           onClose={close}
+        />
+      )}
+      {update && announcing && (
+        <UpdateDialog
+          version={update}
+          onClose={(silence) => {
+            if (silence) localStorage.setItem(SEEN, update);
+            setAnnouncing(false);
+          }}
         />
       )}
       {dialog?.type === "manual" && <ManualDialog onClose={close} />}
