@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -54,6 +54,9 @@ pub struct JobView {
     pub failed: usize,
     pub problems: Vec<String>,
     pub error: Option<String>,
+    /// Lo que ha durado, sin contar las pausas.
+    #[serde(default)]
+    pub seconds: u64,
 }
 
 struct Job {
@@ -79,18 +82,23 @@ struct Saved {
 }
 
 type Emit = Arc<dyn Fn(JobView) + Send + Sync>;
+/// Recibe el trabajo, lo que ha durado esta vez y los nombres de los primeros archivos copiados.
+type Finished = Box<dyn Fn(&JobView, Duration, Vec<String>) + Send + Sync>;
 
 pub struct Queue {
     pub marks: Arc<Marks>,
     jobs: Mutex<BTreeMap<u64, Arc<Job>>>,
     next: AtomicU64,
     emit: Emit,
+    finished: Arc<OnceLock<Finished>>,
     path: PathBuf,
     /// Hay cambios sin guardar.
     dirty: Arc<AtomicBool>,
     saving: Mutex<()>,
 }
 
+/// Archivos que se nombran al terminar.
+const NAMED: usize = 200;
 const SAVE_EVERY: Duration = Duration::from_secs(5);
 
 impl Queue {
@@ -120,7 +128,20 @@ impl Queue {
             jobs.insert(id, Arc::new(job));
         }
         let next = AtomicU64::new(jobs.len() as u64 + 1);
-        Self { marks, jobs: Mutex::new(jobs), next, emit, path, dirty, saving: Mutex::default() }
+        let finished = Arc::default();
+        Self { marks, jobs: Mutex::new(jobs), next, emit, finished, path, dirty, saving: Mutex::default() }
+    }
+
+    /// Llama a `finished` cuando un trabajo termina, falla o se cancela, pero no cuando se pausa.
+    pub fn on_finish(&self, finished: Finished) {
+        let _ = self.finished.set(finished);
+    }
+
+    /// Está en marcha, en espera o en pausa.
+    pub fn is_open(&self, id: u64) -> bool {
+        self.job(id).is_ok_and(|j| {
+            matches!(j.view.lock().unwrap().state, State::Waiting | State::Running | State::Paused)
+        })
     }
 
     /// Lo que hay en la lista, por orden de llegada.
@@ -179,6 +200,7 @@ impl Queue {
             failed: 0,
             problems: Vec::new(),
             error: None,
+            seconds: 0,
         };
         let mut account = session.ctx.params.clone();
         account.password.clear();
@@ -277,11 +299,15 @@ impl Queue {
     }
 
     fn launch(&self, job: Arc<Job>) {
-        let (marks, emit) = (self.marks.clone(), self.emit.clone());
+        let (marks, emit, finished) = (self.marks.clone(), self.emit.clone(), self.finished.clone());
         let Some(session) = job.session.lock().unwrap().clone() else {
             // Solo se llega aquí al cancelar algo de otro día sin conexión con su servidor.
             let problems = transfer::abandon(&marks, &job.plan, &job.account.server_key());
-            emit(job.update(|v| (v.state, v.error, v.problems) = (State::Cancelled, None, problems)));
+            let view = job.update(|v| (v.state, v.error, v.problems) = (State::Cancelled, None, problems));
+            if let Some(finished) = finished.get() {
+                finished(&view, Duration::ZERO, job.plan.lock().unwrap().copied(NAMED));
+            }
+            emit(view);
             return;
         };
         emit(job.update(|v| {
@@ -291,6 +317,7 @@ impl Queue {
         }));
         tokio::spawn(async move {
             let running = job.running.lock().await;
+            let start = Instant::now();
             let report = |snapshot: Snapshot| {
                 emit(job.update(|v| {
                     v.state = State::Running;
@@ -301,7 +328,9 @@ impl Queue {
                 transfer::run(&session, &marks, &job.plan, job.signal.subscribe(), &report).await;
             drop(running);
             session.release().await;
-            emit(job.update(|v| {
+            let took = start.elapsed();
+            let view = job.update(|v| {
+                v.seconds += took.as_secs();
                 v.copied = outcome.copied;
                 v.skipped = outcome.skipped;
                 v.failed = outcome.failed;
@@ -312,7 +341,11 @@ impl Queue {
                     End::Cancelled => (State::Cancelled, None),
                     End::Stopped(reason) => (State::Failed, Some(reason)),
                 };
-            }));
+            });
+            if let Some(finished) = finished.get().filter(|_| view.state != State::Paused) {
+                finished(&view, took, job.plan.lock().unwrap().copied(NAMED));
+            }
+            emit(view);
         });
     }
 }

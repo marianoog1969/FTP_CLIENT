@@ -137,6 +137,8 @@ export function NameDialog(props: {
   title: string;
   action: string;
   initial?: string;
+  /** El nombre propuesto se puede aceptar tal cual. */
+  keepName?: boolean;
   onSubmit: (name: string) => Promise<void>;
   onClose: () => void;
 }) {
@@ -168,7 +170,7 @@ export function NameDialog(props: {
           <button type="button" onClick={props.onClose}>
             Cancelar
           </button>
-          <button type="submit" className="primary" disabled={working || name.trim() === initial}>
+          <button type="submit" className="primary" disabled={working || (!props.keepName && name.trim() === initial)}>
             {props.action}
           </button>
         </div>

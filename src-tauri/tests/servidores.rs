@@ -12,13 +12,18 @@ use std::{
 
 use cliente_ftp_lib::{
     edit::{Edits, Uploaded},
-    engine::{ConnectParams, Context, Entry, EntryKind, Protocol},
+    engine::{
+        proxy::{Proxy, ProxyKind},
+        ConnectParams, Context, Entry, EntryKind, Protocol,
+    },
     error::{AppError, TrustSubject},
+    explore::{self, Pattern, Place},
     marks::Marks,
     ops::{self, Scope},
     queue::{JobView, Queue, State},
     session::Session,
     sync::{self, Action, Comparison, Mode, Reason},
+    preview::{self, Preview},
     transfer::{plan, run, Direction, End, OnConflict, Outcome, Plan, Request, Signal, Snapshot},
     trust::TrustStore,
 };
@@ -45,6 +50,8 @@ impl Setup {
             user: "ftpprueba".into(),
             password: PASSWORD.into(),
             key_file: None,
+            read_only: false,
+            direct: false,
         }
     }
 
@@ -782,6 +789,129 @@ async fn respects_the_speed_limit() {
         assert_eq!(outcome.copied, 3, "{outcome:?}");
         let seconds = start.elapsed().as_secs_f64();
         assert!((1.6..4.0).contains(&seconds), "{protocol:?} {port}: {seconds}");
+        session.close().await;
+    }
+}
+
+#[tokio::test]
+async fn read_only_sites_cannot_be_changed() {
+    let Some(setup) = setup() else { return };
+    for (protocol, port) in [(Protocol::Ftp, 2121), (Protocol::Sftp, 2222)] {
+        let owner = setup.open(setup.params(protocol, port)).await;
+        let dir = fresh_dir(&owner, "solo-lectura").await;
+        let local = setup.temp.path().join(format!("origen-{port}"));
+        std::fs::create_dir(&local).unwrap();
+        std::fs::write(local.join("a.txt"), b"hola").unwrap();
+        let marks = setup.marks();
+        let from = local.to_str().unwrap();
+        let sent = transfer(&marks, &owner, Direction::Upload, from, &["a.txt"], &dir, OnConflict::Skip).await;
+        assert_eq!(sent.1.copied, 1);
+
+        let params = ConnectParams { read_only: true, ..setup.params(protocol, port) };
+        let session = setup.open(params).await;
+        assert!(session.mkdir(&format!("{dir}/nueva")).await.is_err());
+        let mut lease = session.browse().await.unwrap();
+        let names = ["a.txt".to_owned()];
+        assert_eq!(ops::delete(lease.client(), &dir, &names).await.unwrap().done, 0);
+        assert_eq!(ops::chmod(lease.client(), &dir, &names, 0o600, Scope::Selected).await.unwrap().done, 0);
+        assert!(ops::rename(lease.client(), &format!("{dir}/a.txt"), &format!("{dir}/b.txt")).await.is_err());
+        drop(lease);
+        std::fs::write(local.join("a.txt"), b"otra cosa").unwrap();
+        let (_, outcome, _) =
+            transfer(&marks, &session, Direction::Upload, from, &["a.txt"], &dir, OnConflict::Overwrite).await;
+        assert_eq!((outcome.copied, outcome.failed), (0, 1));
+        // Bajar sí se puede, y el original sigue como estaba.
+        let back = setup.temp.path().join(format!("vuelta-{port}"));
+        std::fs::create_dir(&back).unwrap();
+        let to = back.to_str().unwrap();
+        let (_, outcome, _) =
+            transfer(&marks, &session, Direction::Download, &dir, &["a.txt"], to, OnConflict::Overwrite).await;
+        assert_eq!(outcome.copied, 1, "{outcome:?}");
+        assert_eq!(std::fs::read(back.join("a.txt")).unwrap(), b"hola");
+        session.close().await;
+        owner.close().await;
+    }
+}
+
+/// Proxy HTTP que cuenta las conexiones que pasan por él.
+async fn http_proxy() -> (Proxy, Arc<AtomicU64>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let count = Arc::new(AtomicU64::new(0));
+    let seen = count.clone();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            seen.fetch_add(1, Ordering::Relaxed);
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(client.read_u8().await.unwrap());
+                }
+                let head = String::from_utf8(head).unwrap();
+                let target = head.split(' ').nth(1).unwrap().to_owned();
+                let mut server = tokio::net::TcpStream::connect(target).await.unwrap();
+                client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+            });
+        }
+    });
+    let proxy = Proxy {
+        kind: ProxyKind::Http,
+        host: "127.0.0.1".into(),
+        port,
+        user: String::new(),
+        password: String::new(),
+    };
+    (proxy, count)
+}
+
+#[tokio::test]
+async fn connects_through_a_proxy() {
+    let Some(setup) = setup() else { return };
+    for (protocol, port) in [(Protocol::Ftp, 2121), (Protocol::Ftps, 2123), (Protocol::Sftp, 2222)] {
+        // Acepta antes la identidad del servidor.
+        setup.open(setup.params(protocol, port)).await.close().await;
+        let (proxy, count) = http_proxy().await;
+        let mut ctx = setup.context(setup.params(protocol, port));
+        ctx.proxy = Some(proxy);
+        let (session, home, _) = Session::open(ctx).await.unwrap_or_else(|e| panic!("{protocol:?}: {e:?}"));
+        assert_eq!(home, "/home/ftpprueba");
+        // En FTP, los datos de cada listado van por otra conexión, que también tiene que pasar por él.
+        let used = count.load(Ordering::Relaxed);
+        assert_eq!(used, if protocol == Protocol::Sftp { 1 } else { 2 }, "{protocol:?}");
+        session.close().await;
+    }
+}
+
+#[tokio::test]
+async fn searches_measures_and_previews_on_the_server() {
+    let Some(setup) = setup() else { return };
+    for (protocol, port) in [(Protocol::Ftp, 2121), (Protocol::Ftp, 2124), (Protocol::Sftp, 2222)] {
+        let session = Arc::new(setup.open(setup.params(protocol, port)).await);
+        let dir = fresh_dir(&session, "buscar").await;
+        on_server(&format!(
+            "cd '{dir}' && mkdir -p 'uno/dos tres' && echo -n 12345 > 'uno/dos tres/Árbol.txt' \
+             && echo -n 'añ' > arbol.md && ln -s . uno/bucle"
+        ));
+        let place = Place::Remote(session.clone());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let hits = Mutex::new(Vec::new());
+        let report = |f: explore::Found| hits.lock().unwrap().extend(f.hits);
+        let end = explore::search(&place, &dir, &Pattern::new("arbol"), &cancel, &report).await.unwrap();
+        assert!(end.problems.is_empty(), "{end:?}");
+        let mut found: Vec<_> =
+            hits.into_inner().unwrap().into_iter().map(|h| format!("{}/{}", h.dir, h.entry.name)).collect();
+        found.sort();
+        assert_eq!(found, [format!("{dir}/arbol.md"), format!("{dir}/uno/dos tres/Árbol.txt")]);
+
+        let size = explore::measure(&place, &dir, &["uno".into()], &cancel, &|_| {}).await.unwrap();
+        assert_eq!(size.bytes, 5, "{protocol:?} {size:?}");
+
+        let temp = setup.temp.path().join("vistas");
+        let shown = preview::remote(&session, &dir, "arbol.md", &temp).await.unwrap();
+        assert_eq!(shown, Preview::Text { text: "añ".into(), cut: false });
+        assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 0);
         session.close().await;
     }
 }

@@ -14,4 +14,7 @@ export interface Server {
   user: string;
   /** Nombre del sitio guardado, si se ha conectado desde uno. */
   site: string | null;
+  siteId: string | null;
+  color: string | null;
+  readOnly: boolean;
 }

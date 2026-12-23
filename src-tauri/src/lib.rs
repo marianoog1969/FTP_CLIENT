@@ -1,20 +1,34 @@
+pub mod access;
+pub mod archive;
 pub mod edit;
 pub mod engine;
 pub mod error;
+pub mod explore;
+pub mod explorer;
+pub mod favorites;
 pub mod filezilla;
+pub mod history;
+pub mod icons;
 pub mod limits;
 pub mod local;
 pub mod marks;
+mod notify;
 pub mod ops;
+pub mod preview;
 pub mod queue;
+pub mod schedule;
 mod secrets;
 pub mod session;
 pub mod settings;
 pub mod sites;
 mod store;
 pub mod sync;
+mod tasks;
+mod tools;
 pub mod transfer;
 pub mod trust;
+pub mod update;
+pub mod vault;
 #[cfg(all(windows, target_env = "gnu"))]
 mod webview_loader;
 
@@ -31,16 +45,19 @@ use tokio_util::sync::CancellationToken;
 use edit::{EditView, Edits, Uploaded};
 use engine::{ConnectParams, Context, Entry};
 use error::{AppError, Result};
+use favorites::Favorites;
+use history::History;
 use limits::Limits;
 use local::{Folder, FolderKind};
 use marks::Marks;
 use ops::{Report, Scope};
-use queue::{JobView, Queue};
+use queue::{JobView, Queue, State as JobState};
+use schedule::Schedule;
 use session::Session;
 use settings::{Settings, SettingsStore};
 use sites::{Imported, Site, Sites};
 use sync::Comparison;
-use transfer::{OnConflict, PlanSummary, Request};
+use transfer::{Direction, OnConflict, PlanSummary, Request};
 use trust::TrustStore;
 
 #[cfg(all(windows, target_env = "gnu"))]
@@ -61,6 +78,13 @@ struct AppState {
     /// Última comparación de carpetas de cada pestaña.
     comparisons: Mutex<HashMap<u64, (Arc<Session>, Comparison)>>,
     comparing: Mutex<HashMap<u64, CancellationToken>>,
+    /// Búsquedas y medidas en marcha.
+    tasks: Mutex<HashMap<u64, CancellationToken>>,
+    favorites: Favorites,
+    history: Arc<History>,
+    schedule: Schedule,
+    /// Trabajos de la última vez de cada sincronización programada.
+    scheduled: Mutex<HashMap<String, Vec<u64>>>,
 }
 
 impl AppState {
@@ -69,13 +93,16 @@ impl AppState {
         session.ok_or_else(|| AppError::other("No hay ninguna conexión abierta."))
     }
 
-    fn context(&self, app: AppHandle, tab: u64, params: ConnectParams) -> Context {
+    fn context(&self, app: AppHandle, tab: u64, params: ConnectParams) -> Result<Context> {
         let log = Arc::new(move |line: String| {
             let _ = app.emit("log", LogLine { tab, line });
         });
         let mut ctx = Context::new(params, self.trust.clone(), log);
         ctx.limits = self.limits.clone();
-        ctx
+        if !ctx.params.direct {
+            ctx.proxy = self.settings.get().proxy()?;
+        }
+        Ok(ctx)
     }
 
     /// Conexión con la que seguir un trabajo: la de su pestaña, la de otra con la misma cuenta o
@@ -85,7 +112,9 @@ impl AppState {
         let key = account.server_key();
         {
             let sessions = self.sessions.lock().unwrap();
-            let same = |s: &&Arc<Session>| s.ctx.server_key() == key;
+            let same = |s: &&Arc<Session>| {
+                s.ctx.server_key() == key && s.ctx.params.read_only == account.read_only
+            };
             let own = sessions.get(&tab).filter(same).map(|s| (tab, s.clone()));
             let other = || sessions.iter().find(|(_, s)| same(s)).map(|(tab, s)| (*tab, s.clone()));
             if let Some(found) = own.or_else(other) {
@@ -105,7 +134,7 @@ impl AppState {
                 account.host, account.user
             ))
         })?;
-        let session = Arc::new(Session::detached(self.context(app, 0, params)));
+        let session = Arc::new(Session::detached(self.context(app, 0, params)?));
         session.set_connections(self.settings.get().connections);
         detached.insert(key, Arc::downgrade(&session));
         Ok(Some((0, session)))
@@ -126,9 +155,12 @@ impl AppState {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Listing {
     path: String,
     entries: Vec<Entry>,
+    /// Se puede fiar de las fechas para comparar.
+    exact_times: bool,
 }
 
 #[derive(Serialize)]
@@ -160,7 +192,7 @@ async fn open_session(
     start: Option<String>,
 ) -> Result<Listing> {
     state.end_session(tab).await;
-    let ctx = state.context(app, tab, params);
+    let ctx = state.context(app, tab, params)?;
     if let Some(fingerprint) = accept {
         state.trust.accept(&ctx.trust_key(), &fingerprint)?;
     }
@@ -172,8 +204,9 @@ async fn open_session(
         }
     }
     session.set_connections(state.settings.get().connections);
+    let exact_times = session.exact_times();
     state.sessions.lock().unwrap().insert(tab, Arc::new(session));
-    Ok(Listing { path, entries })
+    Ok(Listing { path, entries, exact_times })
 }
 
 /// Conecta y devuelve la carpeta inicial. `accept` es la huella que el usuario acaba de confirmar.
@@ -199,7 +232,7 @@ async fn connect_site(
     accept: Option<String>,
 ) -> Result<Option<Listing>> {
     let Some(params) = state.sites.params(&id, password)? else { return Ok(None) };
-    let start = state.sites.list().into_iter().find(|s| s.id == id).and_then(|s| s.remote_dir);
+    let start = state.sites.get(&id).and_then(|s| s.remote_dir);
     open_session(app, &state, tab, params, accept, start).await.map(Some)
 }
 
@@ -214,14 +247,23 @@ fn list_sites(state: State<'_, AppState>) -> Vec<Site> {
     state.sites.list()
 }
 
+/// Vuelve a leer la lista común, que puede tardar si la red no responde. Devuelve el problema que haya.
 #[tauri::command]
-fn save_site(state: State<'_, AppState>, site: Site, password: Option<String>) -> Result<Site> {
+async fn refresh_shared(app: AppHandle) -> Result<Option<String>> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().sites.refresh())
+        .await
+        .map_err(|e| AppError::other(e.to_string()))
+}
+
+#[tauri::command]
+async fn save_site(state: State<'_, AppState>, site: Site, password: Option<String>) -> Result<Site> {
     state.sites.save(site, password)
 }
 
 #[tauri::command]
-fn delete_site(state: State<'_, AppState>, id: String) -> Result<()> {
-    state.sites.delete(&id)
+async fn delete_site(state: State<'_, AppState>, id: String) -> Result<()> {
+    state.sites.delete(&id)?;
+    state.favorites.set(&id, Default::default())
 }
 
 /// Archivo de sitios de FileZilla, si está instalado en este equipo.
@@ -231,14 +273,16 @@ fn filezilla_file(app: AppHandle) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+/// Devuelve `None` si el archivo está cifrado y falta la clave.
 #[tauri::command]
-async fn import_sites(state: State<'_, AppState>, path: PathBuf) -> Result<Imported> {
-    state.sites.import(&path)
+async fn import_sites(state: State<'_, AppState>, path: PathBuf, key: Option<String>) -> Result<Option<Imported>> {
+    state.sites.import(&path, key.as_deref())
 }
 
+/// Con `key` lleva también las contraseñas, y todo cifrado con ella.
 #[tauri::command]
-async fn export_sites(state: State<'_, AppState>, path: PathBuf) -> Result<usize> {
-    state.sites.export(&path)
+async fn export_sites(state: State<'_, AppState>, path: PathBuf, key: Option<String>) -> Result<usize> {
+    state.sites.export(&path, key.as_deref())
 }
 
 #[tauri::command]
@@ -248,8 +292,13 @@ fn get_settings(state: State<'_, AppState>) -> Settings {
 
 /// Los cambios valen también para lo que ya está en marcha.
 #[tauri::command]
-async fn save_settings(state: State<'_, AppState>, settings: Settings) -> Result<Settings> {
-    let settings = state.settings.set(settings)?;
+async fn save_settings(
+    state: State<'_, AppState>,
+    settings: Settings,
+    proxy_password: Option<String>,
+) -> Result<Settings> {
+    let settings = state.settings.set(settings, proxy_password)?;
+    state.sites.share(settings.shared_dir.as_deref());
     settings.apply(&state.limits);
     let detached = state.detached.lock().unwrap().values().filter_map(Weak::upgrade).collect::<Vec<_>>();
     let open = state.sessions.lock().unwrap().values().cloned().collect::<Vec<_>>();
@@ -291,8 +340,9 @@ fn open_downloads() -> Result<()> {
 
 #[tauri::command]
 async fn list_remote(state: State<'_, AppState>, tab: u64, path: String) -> Result<Listing> {
-    let (path, entries) = state.session(tab)?.list(&path).await?;
-    Ok(Listing { path, entries })
+    let session = state.session(tab)?;
+    let (path, entries) = session.list(&path).await?;
+    Ok(Listing { path, entries, exact_times: session.exact_times() })
 }
 
 #[tauri::command]
@@ -459,7 +509,7 @@ async fn list_local(path: PathBuf, parent: bool) -> Result<Listing> {
     let entries = tauri::async_runtime::spawn_blocking(move || local::list(&path))
         .await
         .map_err(|e| AppError::other(e.to_string()))??;
-    Ok(Listing { path: shown, entries })
+    Ok(Listing { path: shown, entries, exact_times: true })
 }
 
 /// Separa las rutas soltadas desde el Explorador en carpeta y nombre.
@@ -476,6 +526,9 @@ fn split_paths(paths: Vec<PathBuf>) -> Vec<(String, String)> {
 #[tauri::command]
 async fn prepare_transfer(state: State<'_, AppState>, tab: u64, request: Request) -> Result<Prepared> {
     let session = state.session(tab)?;
+    if session.ctx.params.read_only && request.direction == Direction::Upload {
+        return Err(AppError::read_only());
+    }
     let plan = transfer::plan(&session, &state.queue.marks, &request).await?;
     let summary = plan.summary();
     let label = match &request.names[..] {
@@ -553,6 +606,9 @@ fn close_edit(state: State<'_, AppState>, id: u64) {
 #[tauri::command]
 async fn compare_folders(state: State<'_, AppState>, tab: u64, request: sync::Request) -> Result<Comparison> {
     let session = state.session(tab)?;
+    if session.ctx.params.read_only && request.mode != sync::Mode::Download {
+        return Err(AppError::read_only());
+    }
     let cancel = CancellationToken::new();
     if let Some(old) = state.comparing.lock().unwrap().insert(tab, cancel.clone()) {
         old.cancel();
@@ -588,6 +644,34 @@ async fn apply_sync(state: State<'_, AppState>, tab: u64, chosen: Vec<usize>) ->
     Ok(())
 }
 
+/// A partir de lo que dura esto, una transferencia merece un aviso.
+const LONG: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Avisa de que ha acabado una transferencia larga, si no se está mirando el programa.
+fn announce(app: &AppHandle, job: &JobView, took: std::time::Duration) {
+    let state = app.state::<AppState>();
+    let watching = app.get_webview_window("main").is_none_or(|w| w.is_focused().unwrap_or(false));
+    if took < LONG || job.state == JobState::Cancelled || watching || !state.settings.get().notify_finished {
+        return;
+    }
+    let title = match (job.state, job.failed, job.direction) {
+        (JobState::Failed, ..) => "Transferencia detenida",
+        (_, 1.., _) => "Transferencia terminada con fallos",
+        (_, _, Direction::Upload) => "Subida terminada",
+        (_, _, Direction::Download) => "Bajada terminada",
+    };
+    let text = format!("{}, {}", job.label, job.host);
+    let window = app.get_webview_window("main");
+    #[cfg(windows)]
+    let handle = window.as_ref().and_then(|w| w.hwnd().ok()).map_or(0, |h| h.0 as isize);
+    #[cfg(not(windows))]
+    let handle = 0;
+    notify::show(handle, title, &text);
+    if let Some(window) = window {
+        let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
+    }
+}
+
 pub fn run() {
     #[cfg(windows)]
     if tauri::webview_version().is_err() {
@@ -608,6 +692,14 @@ pub fn run() {
                 }),
             ));
             tauri::async_runtime::spawn(queue.clone().autosave());
+            let history = Arc::new(History::open(data.join("historial.jsonl")));
+            let (handle, records) = (app.handle().clone(), history.clone());
+            queue.on_finish(Box::new(move |job, took, files| {
+                if let Ok(record) = records.add(job, files) {
+                    let _ = handle.emit("history", record);
+                }
+                announce(&handle, job, took);
+            }));
             let settings = SettingsStore::open(data.join("ajustes.json"));
             let limits = Arc::new(Limits::default());
             settings.get().apply(&limits);
@@ -620,9 +712,11 @@ pub fn run() {
             ));
             let watched = edits.clone();
             tauri::async_runtime::spawn(async move { watched.watch().await });
+            let sites = Sites::open(data.join("sitios.json"));
+            sites.share(settings.get().shared_dir.as_deref());
             app.manage(AppState {
                 trust: Arc::new(TrustStore::open(data.join("servidores-conocidos.json"))),
-                sites: Sites::open(data.join("sitios.json")),
+                sites,
                 sessions: Mutex::default(),
                 detached: Mutex::default(),
                 queue,
@@ -631,7 +725,14 @@ pub fn run() {
                 edits,
                 comparisons: Mutex::default(),
                 comparing: Mutex::default(),
+                tasks: Mutex::default(),
+                favorites: Favorites::open(data.join("favoritas.json")),
+                history,
+                schedule: Schedule::open(data.join("programadas.json")),
+                scheduled: Mutex::default(),
             });
+            tauri::async_runtime::spawn(tasks::watch(app.handle().clone()));
+            tauri::async_runtime::spawn(update::clean());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -639,6 +740,7 @@ pub fn run() {
             connect_site,
             disconnect,
             list_sites,
+            refresh_shared,
             save_site,
             delete_site,
             filezilla_file,
@@ -677,6 +779,27 @@ pub fn run() {
             compare_folders,
             cancel_compare,
             apply_sync,
+            tasks::list_schedule,
+            tasks::save_schedule,
+            tasks::delete_schedule,
+            tasks::run_schedule,
+            tools::search_files,
+            tools::measure_files,
+            tools::cancel_task,
+            tools::preview_file,
+            tools::compress_files,
+            tools::extract_file,
+            tools::local_permissions,
+            tools::local_access,
+            tools::file_types,
+            tools::drop_folder,
+            tools::get_favorites,
+            tools::set_favorites,
+            tools::list_history,
+            tools::clear_history,
+            tools::export_history,
+            tools::install_update,
+            tools::restart,
         ])
         .build(tauri::generate_context!())
         .expect("no se ha podido iniciar la ventana")

@@ -42,6 +42,10 @@ impl AppError {
         Self::Lost { message: message.into() }
     }
 
+    pub fn read_only() -> Self {
+        Self::other("Este sitio está marcado como de solo lectura: no se cambia nada en el servidor.")
+    }
+
     pub fn is_lost(&self) -> bool {
         matches!(self, Self::Lost { .. })
     }

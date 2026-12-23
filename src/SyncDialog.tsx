@@ -4,7 +4,7 @@ import { api, asError, errorText, type Comparison, type SyncItem, type SyncMode 
 import { Modal } from "./Dialogs";
 import { bytes, count } from "./format";
 
-const MODES: Record<SyncMode, { label: string; detail: string }> = {
+export const SYNC_MODES: Record<SyncMode, { label: string; detail: string }> = {
   upload: { label: "Subir cambios", detail: "El servidor queda como este equipo." },
   download: { label: "Bajar cambios", detail: "Este equipo queda como el servidor." },
   both: { label: "En los dos sentidos", detail: "Gana la versión más reciente. No borra nada." },
@@ -31,13 +31,17 @@ interface Props {
   tab: number;
   localDir: string;
   remoteDir: string;
+  /** Solo se puede bajar. */
+  readOnly: boolean;
+  /** Falta si la conexión no es de un sitio guardado. */
+  onSchedule?: (mode: SyncMode) => void;
   onClose: () => void;
 }
 
 const deletes = (item: SyncItem) => item.reason === "extra";
 
-export function SyncDialog({ tab, localDir, remoteDir, onClose }: Props) {
-  const [mode, setMode] = useState<SyncMode>("upload");
+export function SyncDialog({ tab, localDir, remoteDir, readOnly, onSchedule, onClose }: Props) {
+  const [mode, setMode] = useState<SyncMode>(readOnly ? "download" : "upload");
   const [found, setFound] = useState<Comparison | null>(null);
   const [chosen, setChosen] = useState<ReadonlySet<number>>(new Set());
   const [state, setState] = useState<"idle" | "comparing" | "applying">("idle");
@@ -119,17 +123,17 @@ export function SyncDialog({ tab, localDir, remoteDir, onClose }: Props) {
       </dl>
       <fieldset className="modes">
         <legend>Qué hacer</legend>
-        {(Object.keys(MODES) as SyncMode[]).map((key) => (
+        {(Object.keys(SYNC_MODES) as SyncMode[]).map((key) => (
           <label key={key} className="check">
             <input
               type="radio"
               name="modo"
               checked={mode === key}
-              disabled={state === "applying"}
+              disabled={state === "applying" || (readOnly && key !== "download")}
               onChange={() => changeMode(key)}
             />
             <span>
-              <strong>{MODES[key].label}</strong> {MODES[key].detail}
+              <strong>{SYNC_MODES[key].label}</strong> {SYNC_MODES[key].detail}
             </span>
           </label>
         ))}
@@ -207,6 +211,11 @@ export function SyncDialog({ tab, localDir, remoteDir, onClose }: Props) {
         </p>
       )}
       <div className="actions">
+        {onSchedule && (
+          <button type="button" className="quiet first" onClick={() => onSchedule(mode)}>
+            Programar…
+          </button>
+        )}
         <button type="button" onClick={onClose}>
           {found && items.length === 0 ? "Cerrar" : "Cancelar"}
         </button>

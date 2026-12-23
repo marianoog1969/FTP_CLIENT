@@ -1,6 +1,8 @@
+import { listen } from "@tauri-apps/api/event";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api, errorText, type About } from "./api";
 import { Modal } from "./Dialogs";
+import { bytes } from "./format";
 import { newVersion } from "./updates";
 
 const PUBLISHER = "Servicio de Informática CIS GUILLERMO MIRANDA - MURCIA";
@@ -67,7 +69,23 @@ const CHAPTERS: { title: string; body: ReactNode }[] = [
         <h4>Encontrar un archivo</h4>
         <p>
           El botón de la lupa, o <Key>Ctrl+F</Key>, filtra la carpeta abierta por nombre. Puedes usar
-          comodines, como <code>*.jpg</code>. No busca dentro de las subcarpetas.
+          comodines, como <code>*.jpg</code>. El botón de al lado, o <Key>Ctrl+Mayús+F</Key>, busca
+          también en las subcarpetas.
+        </p>
+        <h4>Copiar y pegar</h4>
+        <p>
+          <Key>Ctrl+C</Key> en un panel y <Key>Ctrl+V</Key> en el otro hacen lo mismo que <b>Subir</b> o{" "}
+          <b>Bajar</b>.
+        </p>
+        <h4>Llevar archivos al escritorio</h4>
+        <p>
+          Arrastra lo que quieras del panel del servidor y suéltalo en el escritorio o en una carpeta
+          abierta en el Explorador. Se baja allí.
+        </p>
+        <h4>Favoritas</h4>
+        <p>
+          La estrella guarda la carpeta abierta y te lleva a las que ya tengas. Cada sitio tiene las
+          suyas.
         </p>
       </>
     ),
@@ -91,16 +109,33 @@ const CHAPTERS: { title: string; body: ReactNode }[] = [
         <h4>Velocidad</h4>
         <p>
           En <b>Ajustes</b> eliges cuántos archivos se copian a la vez y la velocidad máxima de subida
-          y de bajada.
+          y de bajada. También, si Windows te avisa al terminar una transferencia larga mientras usas
+          otro programa.
+        </p>
+        <h4>Historial</h4>
+        <p>
+          La pestaña <b>Historial</b> guarda lo que se ha copiado, también otros días. Se puede buscar y
+          exportar para abrirlo en Excel.
         </p>
       </>
     ),
   },
   {
-    title: "Editar, borrar y permisos",
+    title: "Ver, editar y borrar",
     body: (
       <>
         <p>Pulsa con el botón derecho sobre un archivo para ver todo lo que puedes hacer con él.</p>
+        <h4>Ver sin bajar</h4>
+        <p>
+          <Key>Espacio</Key> enseña una imagen o un texto sin descargarlo. <Key>Alt+Intro</Key> abre las
+          propiedades, con lo que ocupa una carpeta entera.
+        </p>
+        <h4>Archivos ZIP</h4>
+        <p>
+          En este equipo, <b>Comprimir en ZIP</b> junta lo seleccionado en un archivo y{" "}
+          <b>Descomprimir</b> lo abre en una carpeta nueva. En el servidor no se puede: baja antes el
+          archivo.
+        </p>
         <h4>Editar un archivo del servidor</h4>
         <p>
           <b>Editar</b> abre una copia en tu editor. Cuando la guardas, el programa te ofrece subir los
@@ -114,15 +149,21 @@ const CHAPTERS: { title: string; body: ReactNode }[] = [
         <h4>Permisos</h4>
         <p>
           <b>Permisos</b> cambia quién puede leer, escribir o ejecutar un archivo del servidor. En una
-          carpeta se puede aplicar también a todo su contenido.
+          carpeta se puede aplicar también a todo su contenido. Los de este equipo se ven en{" "}
+          <b>Propiedades</b> o en la columna Permisos.
         </p>
       </>
     ),
   },
   {
-    title: "Sincronizar carpetas",
+    title: "Comparar y sincronizar",
     body: (
       <>
+        <p>
+          <b>Comparar</b>, entre los dos paneles, señala en qué se diferencian las carpetas abiertas. No
+          mira dentro de las subcarpetas ni cambia nada.
+        </p>
+        <h4>Sincronizar</h4>
         <p>
           <b>Sincronizar</b> compara la carpeta abierta en este equipo con la abierta en el servidor.
           Comprueba primero que son las que quieres.
@@ -142,6 +183,18 @@ const CHAPTERS: { title: string; body: ReactNode }[] = [
           Antes de copiar ves la lista de cambios y puedes quitar los que no quieras. Los borrados
           salen sin marcar.
         </p>
+        <h4>Programarla</h4>
+        <p>
+          <b>Programar…</b>, en esa misma ventana, la repite a una hora o cada cierto tiempo. El reloj
+          de arriba enseña todas las que hay y cómo fue la última vez.
+        </p>
+        <ul>
+          <li>El sitio necesita tener la contraseña guardada.</li>
+          <li>
+            Solo se hacen con el programa abierto. Si a su hora estaba cerrado, se hacen al abrirlo.
+          </li>
+          <li>No reemplaza los archivos del destino que sean más recientes.</li>
+        </ul>
       </>
     ),
   },
@@ -153,6 +206,21 @@ const CHAPTERS: { title: string; body: ReactNode }[] = [
           Las contraseñas de los sitios se guardan en el Administrador de credenciales de Windows,
           cifradas con tu cuenta. <b>Olvidarla</b> borra la de un sitio.
         </p>
+        <h4>Ordenarlos</h4>
+        <p>
+          Escribe una <b>Carpeta</b> en cada sitio para agruparlos en la lista. Con un <b>color</b>
+          reconocerás su pestaña de un vistazo.
+        </p>
+        <h4>Solo lectura</h4>
+        <p>
+          En un sitio de <b>solo lectura</b> se puede ver y bajar, pero no subir, borrar ni cambiar
+          nada. Sirve para no tocar un servidor por error.
+        </p>
+        <h4>Lista común</h4>
+        <p>
+          En <b>Ajustes</b> se elige una carpeta de red donde guardar los sitios que comparte todo el
+          equipo. Las contraseñas no van en ella: cada persona escribe la suya una vez.
+        </p>
         <h4>Llevar los sitios a otro equipo</h4>
         <ol>
           <li>
@@ -163,8 +231,8 @@ const CHAPTERS: { title: string; body: ReactNode }[] = [
           </li>
         </ol>
         <p>
-          El archivo no lleva contraseñas, porque cualquiera que lo abriera podría leerlas. Se piden al
-          conectar por primera vez.
+          Puedes exportar también las contraseñas. En ese caso el archivo va cifrado con una clave que
+          eliges y que hará falta para importarlo.
         </p>
         <h4>Venir de FileZilla</h4>
         <p>
@@ -185,7 +253,12 @@ const CHAPTERS: { title: string; body: ReactNode }[] = [
             ["Ctrl+W", "Cerrar la pestaña"],
             ["Ctrl+Tab", "Ir a la pestaña siguiente"],
             ["Ctrl+F", "Filtrar los archivos del panel"],
+            ["Ctrl+Mayús+F", "Buscar en las subcarpetas"],
             ["Ctrl+A", "Seleccionar todo"],
+            ["Ctrl+C", "Copiar"],
+            ["Ctrl+V", "Pegar lo copiado en el otro panel"],
+            ["Espacio", "Vista previa"],
+            ["Alt+Intro", "Propiedades"],
             ["Intro", "Abrir la carpeta o copiar el archivo al otro lado"],
             ["Retroceso", "Subir un nivel"],
             ["F1", "Abrir este manual"],
@@ -213,6 +286,10 @@ const CHAPTERS: { title: string; body: ReactNode }[] = [
           Revisa el servidor, el puerto y el protocolo. Lo habitual es el puerto 22 en SFTP, 21 en FTP
           y FTPS, y 990 en FTPS implícito. Si el resto está bien, puede que la red o un cortafuegos
           bloquee ese puerto.
+        </p>
+        <p>
+          Si en tu red hace falta un proxy para salir, escríbelo en <b>Ajustes</b>. Los servidores de
+          dentro de la red pueden necesitar <b>Conectar sin pasar por el proxy</b>, en su sitio.
         </p>
         <h4>No acepta la contraseña</h4>
         <p>
@@ -268,45 +345,111 @@ export function ManualDialog({ onClose }: { onClose: () => void }) {
   );
 }
 
-export function UpdateDialog(props: { version: string; onClose: (silence: boolean) => void }) {
+interface UpdateProps {
+  version: string;
+  /** Hay archivos editados sin subir, que se perderían de vista al reiniciar. */
+  unsaved: boolean;
+  onClose: (silence: boolean) => void;
+}
+
+export function UpdateDialog({ version, unsaved, onClose }: UpdateProps) {
   const [silence, setSilence] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [current, setCurrent] = useState("");
+  const [state, setState] = useState<"idle" | "working" | "ready">("idle");
+  const [progress, setProgress] = useState({ done: 0, total: 0 });
 
   useEffect(() => {
     void api.about().then((about) => setCurrent(about.version));
+    const stop = listen<typeof progress>("update", ({ payload }) => setProgress(payload));
+    return () => void stop.then((f) => f());
   }, []);
 
-  const download = async () => {
+  const attempt = async (action: () => Promise<void>) => {
+    setError(null);
     try {
-      await api.openDownloads();
-      props.onClose(silence);
+      await action();
+      return true;
     } catch (e) {
       setError(errorText(e));
+      return false;
     }
   };
+  const install = async () => {
+    setState("working");
+    setState((await attempt(api.installUpdate)) ? "ready" : "idle");
+  };
+  const close = () => state !== "working" && onClose(silence);
+  const problem = error && (
+    <p className="notice error" role="alert">
+      {error}
+    </p>
+  );
 
+  if (state === "ready") {
+    return (
+      <Modal title={`La versión ${version} está lista`} onClose={close}>
+        <p>
+          Se usará al volver a abrir el programa. Al reiniciar, lo que se esté copiando queda en pausa.
+        </p>
+        {unsaved && (
+          <p className="notice warn">
+            Hay archivos editados con cambios sin subir. Súbelos antes de reiniciar.
+          </p>
+        )}
+        {problem}
+        <div className="actions">
+          <button type="button" onClick={close}>
+            Más tarde
+          </button>
+          <button
+            type="button"
+            className="primary"
+            autoFocus
+            disabled={unsaved}
+            onClick={() => void attempt(api.restart)}
+          >
+            Reiniciar
+          </button>
+        </div>
+      </Modal>
+    );
+  }
   return (
-    <Modal title="Hay una versión nueva" onClose={() => props.onClose(silence)}>
+    <Modal title="Hay una versión nueva" onClose={close}>
       <p>
-        Ya puedes descargar la versión <strong>{props.version}</strong>. Ahora usas la {current}.
+        Ya puedes pasar a la versión <strong>{version}</strong>. Ahora usas la {current}.
       </p>
       <p>Tus sitios, contraseñas y ajustes se conservan al cambiar de versión.</p>
-      <label className="check">
-        <input type="checkbox" checked={silence} onChange={(e) => setSilence(e.target.checked)} />
-        No volver a mostrar este mensaje para esta versión
-      </label>
-      {error && (
-        <p className="notice error" role="alert">
-          {error}
+      {state === "working" ? (
+        <p role="status">
+          Descargando…{" "}
+          {progress.total > 0 && `${bytes(progress.done)} de ${bytes(progress.total)}`}
         </p>
+      ) : (
+        <label className="check">
+          <input type="checkbox" checked={silence} onChange={(e) => setSilence(e.target.checked)} />
+          No volver a mostrar este mensaje para esta versión
+        </label>
       )}
+      {problem}
       <div className="actions">
-        <button type="button" onClick={() => props.onClose(silence)}>
+        {error && (
+          <button type="button" className="first" onClick={() => void attempt(api.openDownloads)}>
+            Ver la descarga
+          </button>
+        )}
+        <button type="button" disabled={state === "working"} onClick={close}>
           Ahora no
         </button>
-        <button type="button" className="primary" autoFocus onClick={() => void download()}>
-          Ver la descarga
+        <button
+          type="button"
+          className="primary"
+          autoFocus
+          disabled={state === "working"}
+          onClick={() => void install()}
+        >
+          {state === "working" ? "Actualizando…" : "Actualizar"}
         </button>
       </div>
     </Modal>
@@ -373,8 +516,8 @@ export function AboutDialog({ onClose }: { onClose: () => void }) {
       </div>
       <h3>Componentes de terceros</h3>
       <p className="hint">
-        Tauri, Tokio, rustls y roxmltree (MIT o Apache 2.0), russh y russh-sftp (Apache 2.0), suppaftp
-        (MIT o Apache 2.0), React y TanStack Virtual (MIT).
+        Tauri, Tokio, rustls, roxmltree, suppaftp, ureq, argon2, png y jiff (MIT o Apache 2.0, o MIT o
+        Unlicense), russh, russh-sftp y ring (Apache 2.0), zip, React y TanStack Virtual (MIT).
       </p>
       <div className="actions">
         <button type="button" autoFocus onClick={onClose}>

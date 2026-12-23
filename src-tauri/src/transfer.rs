@@ -233,6 +233,11 @@ impl Plan {
         }
     }
 
+    /// Nombres de los primeros archivos ya copiados.
+    pub fn copied(&self, most: usize) -> Vec<String> {
+        self.files.iter().filter(|f| f.status == Status::Done).take(most).map(|f| f.name()).collect()
+    }
+
     pub fn summary(&self) -> PlanSummary {
         PlanSummary {
             files: self.files.len(),

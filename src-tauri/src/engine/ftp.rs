@@ -86,8 +86,16 @@ impl FtpClient {
         };
 
         // Tras un NAT muchos servidores anuncian una IP interna: se usa siempre la de la conexión.
-        let mut stream = stream.passive_stream_builder(|address| {
+        let through = ctx.proxy.clone().map(|proxy| Arc::new((proxy, params.host.clone())));
+        let mut stream = stream.passive_stream_builder(move |address| {
+            let through = through.clone();
             Box::pin(async move {
+                if let Some(through) = through {
+                    // La dirección que se ve desde aquí es la del proxy: solo vale el puerto.
+                    let (proxy, host) = &*through;
+                    let connected = proxy.connect(host, address.port()).await;
+                    return connected.map_err(|e| FtpError::ConnectionError(std::io::Error::other(e)));
+                }
                 let timed_out = || FtpError::ConnectionError(std::io::ErrorKind::TimedOut.into());
                 tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(address))
                     .await
@@ -96,7 +104,7 @@ impl FtpClient {
             })
         });
         stream.set_passive_nat_workaround(true);
-        if stream.get_ref().await.peer_addr().is_ok_and(|a| a.is_ipv6()) {
+        if ctx.proxy.is_none() && stream.get_ref().await.peer_addr().is_ok_and(|a| a.is_ipv6()) {
             stream.set_mode(Mode::ExtendedPassive);
         }
         stream.set_encoding(NameEncoding(ctx.clone())).await;

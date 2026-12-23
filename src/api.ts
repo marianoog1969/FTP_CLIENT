@@ -24,9 +24,13 @@ export interface Entry {
   hidden: boolean;
 }
 
+export type Side = "local" | "remote";
+
 export interface Listing {
   path: string;
   entries: Entry[];
+  /** Se puede fiar de las fechas para comparar. */
+  exactTimes: boolean;
 }
 
 export interface Untrusted {
@@ -76,6 +80,25 @@ export interface Job {
   failed: number;
   problems: string[];
   error: string | null;
+  seconds: number;
+}
+
+/** Transferencia ya terminada, en el historial. */
+export interface HistoryRecord {
+  time: number;
+  host: string;
+  direction: Direction;
+  label: string;
+  target: string;
+  state: Job["state"];
+  copied: number;
+  skipped: number;
+  failed: number;
+  bytes: number;
+  seconds: number;
+  /** Solo los primeros. */
+  files: string[];
+  problems: string[];
 }
 
 /** Sigue en la cola o se puede continuar. */
@@ -93,7 +116,21 @@ export interface Site {
   keyFile: string | null;
   remoteDir: string | null;
   localDir: string | null;
+  /** Carpeta de la lista en la que aparece. */
+  group: string | null;
+  color: string | null;
+  readOnly: boolean;
+  /** Conecta sin pasar por el proxy. */
+  direct: boolean;
+  /** Está en la lista común de la red. */
+  shared: boolean;
   hasPassword: boolean;
+}
+
+/** Carpetas favoritas de un sitio. */
+export interface Favorites {
+  local: string[];
+  remote: string[];
 }
 
 export interface Imported {
@@ -109,6 +146,78 @@ export interface Settings {
   /** En KB por segundo. Cero es sin límite. */
   uploadLimit: number;
   downloadLimit: number;
+  notifyFinished: boolean;
+  sharedDir: string | null;
+  proxy: Proxy | null;
+}
+
+export interface Proxy {
+  kind: "socks5" | "http";
+  host: string;
+  port: number;
+  user: string;
+  hasPassword: boolean;
+}
+
+export interface Hit {
+  dir: string;
+  entry: Entry;
+}
+
+export interface Found {
+  task: number;
+  hits: Hit[];
+  visited: number;
+  current: string;
+}
+
+export interface SearchEnd {
+  visited: number;
+  full: boolean;
+  problems: string[];
+}
+
+export interface Size {
+  files: number;
+  dirs: number;
+  bytes: number;
+  /** Carpetas que no se han podido leer. */
+  unread: number;
+}
+
+export type Preview =
+  | { kind: "image"; url: string }
+  | { kind: "text"; text: string; cut: boolean }
+  | { kind: "unknown" };
+
+export interface Access {
+  owner: string | null;
+  rules: { who: string; allow: boolean; rights: string; inherited: boolean }[];
+}
+
+export interface FileType {
+  icon: string | null;
+  label: string | null;
+}
+
+export type When =
+  | { kind: "every"; minutes: number }
+  /** `days`: 1 es lunes y 7, domingo. */
+  | { kind: "daily"; time: string; days: number[] };
+
+export interface Task {
+  id: string;
+  name: string;
+  site: string;
+  localDir: string;
+  remoteDir: string;
+  mode: SyncMode;
+  deleteExtra: boolean;
+  when: When;
+  enabled: boolean;
+  last?: { time: number; ok: boolean; text: string } | null;
+  next?: number | null;
+  running?: boolean;
 }
 
 export interface About {
@@ -120,7 +229,7 @@ export interface Folder {
   name: string;
   path: string;
   expandable: boolean;
-  kind: "folder" | "desktop" | "downloads" | "documents" | "pictures" | "music" | "videos" | "drive";
+  kind: "folder" | "desktop" | "downloads" | "documents" | "pictures" | "music" | "videos" | "drive" | "server";
 }
 
 export interface Report {
@@ -174,14 +283,25 @@ export const api = {
   listSites: () => invoke<Site[]>("list_sites"),
   /** `password`: `null` conserva la guardada y un texto vacío la borra. */
   saveSite: (site: Site, password: string | null) => invoke<Site>("save_site", { site, password }),
+  /** Vuelve a leer la lista común. Devuelve el problema que haya. */
+  refreshShared: () => invoke<string | null>("refresh_shared"),
+  getFavorites: (site: string) => invoke<Favorites>("get_favorites", { site }),
+  setFavorites: (site: string, folders: Favorites) => invoke<void>("set_favorites", { site, folders }),
   deleteSite: (id: string) => invoke<void>("delete_site", { id }),
 
   filezillaFile: () => invoke<string | null>("filezilla_file"),
-  importSites: (path: string) => invoke<Imported>("import_sites", { path }),
-  exportSites: (path: string) => invoke<number>("export_sites", { path }),
+  /** Devuelve `null` si el archivo está cifrado y falta la clave. */
+  importSites: (path: string, key: string | null) =>
+    invoke<Imported | null>("import_sites", { path, key }),
+  /** Con `key` lleva también las contraseñas, y todo cifrado. */
+  exportSites: (path: string, key: string | null) => invoke<number>("export_sites", { path, key }),
 
   getSettings: () => invoke<Settings>("get_settings"),
-  saveSettings: (settings: Settings) => invoke<Settings>("save_settings", { settings }),
+  /** `proxyPassword`: `null` conserva la guardada y un texto vacío la borra. */
+  saveSettings: (settings: Settings, proxyPassword: string | null) =>
+    invoke<Settings>("save_settings", { settings, proxyPassword }),
+  installUpdate: () => invoke<void>("install_update"),
+  restart: () => invoke<void>("restart"),
   about: () => invoke<About>("about"),
   openDataDir: () => invoke<void>("open_data_dir"),
   openWebsite: () => invoke<void>("open_website"),
@@ -207,6 +327,34 @@ export const api = {
   deleteLocal: (dir: string, names: string[]) => invoke<void>("delete_local", { dir, names }),
   splitPaths: (paths: string[]) => invoke<[string, string][]>("split_paths", { paths }),
 
+  localPermissions: (dir: string, names: string[]) =>
+    invoke<(string | null)[]>("local_permissions", { dir, names }),
+  localAccess: (dir: string, name: string) => invoke<Access>("local_access", { dir, name }),
+  /** `null` pide el de las carpetas. */
+  fileTypes: (extensions: (string | null)[]) => invoke<FileType[]>("file_types", { extensions }),
+  compress: (dir: string, names: string[], name: string) =>
+    invoke<string>("compress_files", { dir, names, name }),
+  extract: (dir: string, name: string) => invoke<string>("extract_file", { dir, name }),
+  /** Carpeta del Explorador sobre la que se acaba de soltar algo. */
+  dropFolder: () => invoke<string | null>("drop_folder"),
+
+  search: (task: number, tab: number, side: Side, dir: string, text: string) =>
+    invoke<SearchEnd>("search_files", { task, tab, side, dir, text }),
+  measure: (task: number, tab: number, side: Side, dir: string, names: string[]) =>
+    invoke<Size>("measure_files", { task, tab, side, dir, names }),
+  cancelTask: (task: number) => invoke<void>("cancel_task", { task }),
+  preview: (tab: number, side: Side, dir: string, name: string) =>
+    invoke<Preview>("preview_file", { tab, side, dir, name }),
+
+  listHistory: () => invoke<HistoryRecord[]>("list_history"),
+  clearHistory: () => invoke<void>("clear_history"),
+  exportHistory: (path: string) => invoke<number>("export_history", { path }),
+
+  listSchedule: () => invoke<Task[]>("list_schedule"),
+  saveSchedule: (task: Task) => invoke<void>("save_schedule", { task }),
+  deleteSchedule: (id: string) => invoke<void>("delete_schedule", { id }),
+  runSchedule: (id: string) => invoke<void>("run_schedule", { id }),
+
   prepare: (tab: number, request: TransferRequest) =>
     invoke<Prepared>("prepare_transfer", { tab, request }),
   start: (id: number, onConflict: OnConflict) => invoke<void>("start_transfer", { id, onConflict }),
@@ -227,6 +375,10 @@ export const api = {
   cancelCompare: (tab: number) => invoke<void>("cancel_compare", { tab }),
   applySync: (tab: number, chosen: number[]) => invoke<void>("apply_sync", { tab, chosen }),
 };
+
+let lastTask = 0;
+/** Número para una búsqueda o una medida, con el que se puede cortar. */
+export const newTask = () => ++lastTask;
 
 export function asError(error: unknown): AppError {
   if (error && typeof error === "object" && "kind" in error) return error as AppError;

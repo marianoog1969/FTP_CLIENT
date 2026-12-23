@@ -1,7 +1,8 @@
-import { open, save as saveFile } from "@tauri-apps/plugin-dialog";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { open } from "@tauri-apps/plugin-dialog";
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type FormEvent } from "react";
 import { api, errorText, type ConnectParams, type Protocol, type Site } from "./api";
-import { count } from "./format";
+import { SITE_COLORS, siteColor } from "./colors";
+import { ExportDialog } from "./ExportDialog";
 import { Icon } from "./Icon";
 import { ImportDialog } from "./ImportDialog";
 import { PROTOCOLS } from "./protocols";
@@ -16,12 +17,36 @@ const NEW: Site = {
   keyFile: null,
   remoteDir: null,
   localDir: null,
+  group: null,
+  color: null,
+  readOnly: false,
+  direct: false,
+  shared: false,
   hasPassword: false,
 };
 
+/** Han cambiado los ajustes: puede haber otra lista común u otro proxy. */
+export const SETTINGS_CHANGED = "ajustes-cambiados";
 const LAST = "ultimo-sitio";
-/** A partir de tantos sitios compensa un buscador. */
-const SEARCHABLE = 8;
+/** Carpetas de la lista que están plegadas. */
+const FOLDED = "carpetas-plegadas";
+const collator = new Intl.Collator("es", { numeric: true, sensitivity: "base" });
+
+/** Primero los que no están en ninguna carpeta y después, cada carpeta por orden. */
+function grouped(sites: Site[]): { name: string | null; sites: Site[] }[] {
+  const names = [...new Set(sites.flatMap((s) => s.group ?? []))].sort(collator.compare);
+  return [null, ...names]
+    .map((name) => ({ name, sites: sites.filter((s) => s.group === name) }))
+    .filter((g) => g.sites.length > 0);
+}
+
+function readFolded(): string[] {
+  try {
+    return JSON.parse(localStorage.getItem(FOLDED) ?? "[]") as string[];
+  } catch {
+    return [];
+  }
+}
 
 interface Props {
   visible: boolean;
@@ -44,6 +69,11 @@ export function StartPage({ visible, connecting, error, onSite, onConnect }: Pro
   const [problem, setProblem] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [importing, setImporting] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [folded, setFolded] = useState(readFolded);
+  // Por qué no se ha podido leer la lista común, y qué ajustes hay para lo que solo a veces se enseña.
+  const [sharedProblem, setSharedProblem] = useState<string | null>(null);
+  const [options, setOptions] = useState({ shared: false, proxy: false });
   const [exported, setExported] = useState<string | null>(null);
   const form = useRef<HTMLFormElement>(null);
   const isNew = site.id === "";
@@ -58,16 +88,35 @@ export function StartPage({ visible, connecting, error, onSite, onConnect }: Pro
 
   // Al volver a la pestaña puede haber sitios nuevos, guardados desde otra.
   const first = useRef(true);
-  useEffect(() => {
-    if (!visible) return;
-    void api.listSites().then((all) => {
+  const refresh = useCallback(async () => {
+    const show = async () => {
+      const all = await api.listSites();
       setSites(all);
       if (!first.current) return;
       first.current = false;
       const last = all.find((s) => s.id === localStorage.getItem(LAST)) ?? all[0];
       if (last) pick(last);
-    });
-  }, [visible]);
+    };
+    await show();
+    const { sharedDir, proxy } = await api.getSettings();
+    setOptions({ shared: sharedDir !== null, proxy: proxy !== null });
+    // La carpeta de red puede tardar: mientras, ya se ve la copia de este equipo.
+    setSharedProblem(sharedDir === null ? null : await api.refreshShared().catch(errorText));
+    if (sharedDir !== null) await show();
+  }, []);
+  useEffect(() => {
+    if (!visible) return;
+    void refresh();
+    const changed = () => void refresh();
+    window.addEventListener(SETTINGS_CHANGED, changed);
+    return () => window.removeEventListener(SETTINGS_CHANGED, changed);
+  }, [visible, refresh]);
+
+  const fold = (name: string) => {
+    const next = folded.includes(name) ? folded.filter((n) => n !== name) : [...folded, name];
+    setFolded(next);
+    localStorage.setItem(FOLDED, JSON.stringify(next));
+  };
 
   const ready = sites !== null;
   useEffect(() => {
@@ -88,7 +137,7 @@ export function StartPage({ visible, connecting, error, onSite, onConnect }: Pro
       .trim()
       .replace(/^[a-z]+:\/\//i, "")
       .replace(/\/.*$/, "");
-    return { ...site, host, user: site.user.trim(), name: site.name.trim() || host };
+    return { ...site, host, user: site.user.trim(), name: site.name.trim() || host, group: site.group?.trim() || null };
   };
 
   const save = async (): Promise<Site | null> => {
@@ -151,26 +200,10 @@ export function StartPage({ visible, connecting, error, onSite, onConnect }: Pro
     if (path) set({ localDir: path });
   };
 
-  const exportAll = async () => {
-    setExported(null);
-    try {
-      const path = await saveFile({
-        title: "Exportar los sitios",
-        defaultPath: "sitios-ftp.json",
-        filters: [{ name: "Sitios", extensions: ["json"] }],
-      });
-      if (!path) return;
-      const total = await api.exportSites(path);
-      setExported(`${count(total, "sitio exportado", "sitios exportados")}, sin contraseñas.`);
-    } catch (e) {
-      setExported(errorText(e));
-    }
-  };
-
   const usesKey = site.protocol === "sftp" && site.keyFile !== null;
   const wanted = search.trim().toLowerCase();
   const shown = (sites ?? []).filter((s) =>
-    `${s.name} ${s.host} ${s.user}`.toLowerCase().includes(wanted),
+    `${s.name} ${s.host} ${s.user} ${s.group ?? ""}`.toLowerCase().includes(wanted),
   );
   const message = problem ?? error;
 
@@ -184,7 +217,7 @@ export function StartPage({ visible, connecting, error, onSite, onConnect }: Pro
             Nuevo
           </button>
         </div>
-        {(sites?.length ?? 0) >= SEARCHABLE && (
+        {(sites?.length ?? 0) > 0 && (
           <input
             type="search"
             aria-label="Buscar un sitio"
@@ -194,22 +227,50 @@ export function StartPage({ visible, connecting, error, onSite, onConnect }: Pro
           />
         )}
         <div role="listbox" aria-label="Sitios guardados">
-          {shown.map((s) => (
-            <button
-              key={s.id}
-              type="button"
-              role="option"
-              aria-selected={s.id === site.id}
-              onClick={() => s.id !== site.id && pick(s)}
-              onDoubleClick={() => !connecting && enter(s)}
-            >
-              <Icon name={s.protocol === "ftp" ? "unlock" : "server"} />
-              <strong>{s.name}</strong>
-              <span>
-                {s.user}@{s.host}
-              </span>
-            </button>
-          ))}
+          {grouped(shown).map(({ name, sites }) => {
+            // Al buscar se ve todo lo que coincide, aunque su carpeta esté plegada.
+            const open = name === null || wanted !== "" || !folded.includes(name);
+            return (
+              <div key={name ?? ""} role="group" aria-label={name ?? undefined}>
+                {name !== null && (
+                  <button
+                    type="button"
+                    className={`site-group${open ? " open" : ""}`}
+                    aria-expanded={open}
+                    onClick={() => fold(name)}
+                  >
+                    <Icon name="chevron" />
+                    <span>{name}</span>
+                    <span>{sites.length}</span>
+                  </button>
+                )}
+                {open &&
+                  sites.map((s) => (
+                    <button
+                      key={s.id}
+                      type="button"
+                      role="option"
+                      aria-selected={s.id === site.id}
+                      style={{ "--site": siteColor(s.color) } as CSSProperties}
+                      className={s.color ? "colored" : undefined}
+                      onClick={() => s.id !== site.id && pick(s)}
+                      onDoubleClick={() => !connecting && enter(s)}
+                    >
+                      <Icon name={s.protocol === "ftp" ? "unlock" : "server"} />
+                      <strong>{s.name}</strong>
+                      {s.shared && (
+                        <em title="Está en la lista común">
+                          <Icon name="shared" />
+                        </em>
+                      )}
+                      <span>
+                        {s.user}@{s.host}
+                      </span>
+                    </button>
+                  ))}
+              </div>
+            );
+          })}
           {ready && shown.length === 0 && (
             <p className="hint">
               {wanted
@@ -218,6 +279,11 @@ export function StartPage({ visible, connecting, error, onSite, onConnect }: Pro
             </p>
           )}
         </div>
+        {sharedProblem && (
+          <p className="notice warn" role="status">
+            {sharedProblem}
+          </p>
+        )}
         {exported && (
           <p className="hint" role="status">
             {exported}
@@ -231,7 +297,7 @@ export function StartPage({ visible, connecting, error, onSite, onConnect }: Pro
             type="button"
             className="quiet"
             disabled={!sites?.length}
-            onClick={() => void exportAll()}
+            onClick={() => setExporting(true)}
           >
             Exportar…
           </button>
@@ -242,14 +308,30 @@ export function StartPage({ visible, connecting, error, onSite, onConnect }: Pro
         <h2>{isNew ? "Nuevo sitio" : site.name || "Sin nombre"}</h2>
 
         <fieldset disabled={connecting}>
-          <label>
-            Nombre
-            <input
-              placeholder={site.host || "Por ejemplo, Web de la empresa"}
-              value={site.name}
-              onChange={(e) => set({ name: e.target.value })}
-            />
-          </label>
+          <div className="fields">
+            <label className="grow">
+              Nombre
+              <input
+                placeholder={site.host || "Por ejemplo, Web de la empresa"}
+                value={site.name}
+                onChange={(e) => set({ name: e.target.value })}
+              />
+            </label>
+            <label className="group">
+              Carpeta (opcional)
+              <input
+                list="carpetas"
+                placeholder="Ninguna"
+                value={site.group ?? ""}
+                onChange={(e) => set({ group: e.target.value || null })}
+              />
+              <datalist id="carpetas">
+                {[...new Set((sites ?? []).flatMap((s) => s.group ?? []))].map((name) => (
+                  <option key={name} value={name} />
+                ))}
+              </datalist>
+            </label>
+          </div>
           <div className="fields">
             <label className="protocol">
               Protocolo
@@ -371,6 +453,49 @@ export function StartPage({ visible, connecting, error, onSite, onConnect }: Pro
               Elegir…
             </button>
           </div>
+          <h3>Color y opciones</h3>
+          <div className="swatches" role="radiogroup" aria-label="Color del sitio">
+            {[{ key: null, label: "Sin color" }, ...SITE_COLORS].map(({ key, label }) => (
+              <button
+                key={label}
+                type="button"
+                role="radio"
+                title={label}
+                aria-label={label}
+                aria-checked={site.color === key}
+                style={{ "--site": siteColor(key) } as CSSProperties}
+                onClick={() => set({ color: key })}
+              />
+            ))}
+          </div>
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={site.readOnly}
+              onChange={(e) => set({ readOnly: e.target.checked })}
+            />
+            Solo lectura: no deja subir, borrar ni cambiar nada en el servidor
+          </label>
+          {(options.proxy || site.direct) && (
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={site.direct}
+                onChange={(e) => set({ direct: e.target.checked })}
+              />
+              Conectar sin pasar por el proxy
+            </label>
+          )}
+          {(options.shared || site.shared) && (
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={site.shared}
+                onChange={(e) => set({ shared: e.target.checked })}
+              />
+              En la lista común, sin la contraseña
+            </label>
+          )}
         </fieldset>
 
         <footer>
@@ -410,6 +535,7 @@ export function StartPage({ visible, connecting, error, onSite, onConnect }: Pro
         </footer>
       </form>
 
+      {exporting && <ExportDialog onExported={setExported} onClose={() => setExporting(false)} />}
       {importing && (
         <ImportDialog
           onImported={() => {

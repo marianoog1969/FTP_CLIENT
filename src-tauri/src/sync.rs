@@ -16,7 +16,7 @@ use crate::{
     transfer::{is_ours, Deletion, Direction, Plan, PlannedFile, PARTIAL},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Mode {
     /// El servidor queda como este equipo.

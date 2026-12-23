@@ -1,6 +1,8 @@
 //! Motor de conexión: una interfaz común para FTP, FTPS y SFTP.
 
 mod ftp;
+pub mod proxy;
+mod readonly;
 mod sftp;
 
 use std::{
@@ -53,6 +55,12 @@ pub struct ConnectParams {
     /// Clave privada para SFTP. Si se indica, `password` es su frase de paso.
     #[serde(default)]
     pub key_file: Option<String>,
+    /// No se permite cambiar nada en el servidor.
+    #[serde(default)]
+    pub read_only: bool,
+    /// Conecta sin pasar por el proxy de los ajustes.
+    #[serde(default)]
+    pub direct: bool,
 }
 
 impl ConnectParams {
@@ -138,6 +146,7 @@ pub struct Context {
     pub trust: Arc<TrustStore>,
     pub log: Arc<dyn Fn(String) + Send + Sync>,
     pub limits: Arc<Limits>,
+    pub proxy: Option<proxy::Proxy>,
     /// El servidor no usa UTF-8 en los nombres (solo FTP).
     legacy_names: Arc<AtomicBool>,
 }
@@ -148,7 +157,7 @@ impl Context {
         trust: Arc<TrustStore>,
         log: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Self {
-        Self { params, trust, log, limits: Arc::default(), legacy_names: Arc::default() }
+        Self { params, trust, log, limits: Arc::default(), proxy: None, legacy_names: Arc::default() }
     }
 
     fn log(&self, line: impl Into<String>) {
@@ -170,10 +179,11 @@ impl Context {
 
 pub async fn connect(ctx: &Context) -> Result<Box<dyn RemoteClient>> {
     let connecting = async {
-        Ok(match ctx.params.protocol {
+        let client = match ctx.params.protocol {
             Protocol::Sftp => Box::new(sftp::SftpClient::connect(ctx).await?) as Box<dyn RemoteClient>,
             _ => Box::new(ftp::FtpClient::connect(ctx).await?),
-        })
+        };
+        Ok(if ctx.params.read_only { Box::new(readonly::ReadOnly(client)) } else { client })
     };
     // Margen para la negociación y el inicio de sesión, además de la conexión TCP.
     tokio::time::timeout(CONNECT_TIMEOUT * 3, connecting)
@@ -186,6 +196,10 @@ pub async fn connect(ctx: &Context) -> Result<Box<dyn RemoteClient>> {
 /// Abre la conexión TCP probando todas las direcciones del servidor.
 async fn open_tcp(ctx: &Context) -> Result<TcpStream> {
     let ConnectParams { host, port, .. } = &ctx.params;
+    if let Some(proxy) = &ctx.proxy {
+        ctx.log(format!("Conectando con {host}:{port} a través del proxy {}:{}", proxy.host, proxy.port));
+        return proxy.connect(host, *port).await.map_err(AppError::lost);
+    }
     let addresses: Vec<_> = tokio::net::lookup_host((host.as_str(), *port))
         .await
         .map_err(|_| AppError::lost(format!("No se encuentra el servidor {host}. Revisa el nombre.")))?
