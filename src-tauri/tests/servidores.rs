@@ -11,6 +11,7 @@ use std::{
 };
 
 use cliente_ftp_lib::{
+    background,
     edit::{Edits, Uploaded},
     engine::{
         proxy::{Proxy, ProxyKind},
@@ -21,7 +22,9 @@ use cliente_ftp_lib::{
     marks::Marks,
     ops::{self, Scope},
     queue::{JobView, Queue, State},
+    schedule::{Schedule, Task, When},
     session::Session,
+    sites::{Site, Sites},
     sync::{self, Action, Comparison, Mode, Reason},
     preview::{self, Preview},
     transfer::{plan, run, Direction, End, OnConflict, Outcome, Plan, Request, Signal, Snapshot},
@@ -914,4 +917,80 @@ async fn searches_measures_and_previews_on_the_server() {
         assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 0);
         session.close().await;
     }
+}
+
+/// Lo que hace el programa cuando lo abre Windows a la hora de una sincronización.
+#[tokio::test(flavor = "multi_thread")]
+async fn synchronizes_without_a_window() {
+    let Some(setup) = setup() else { return };
+    let data = setup.temp.path().join("datos");
+    let local = setup.temp.path().join("web");
+    std::fs::create_dir_all(local.join("fotos")).unwrap();
+    std::fs::write(local.join("índice.html"), b"hola").unwrap();
+    std::fs::write(local.join("fotos").join("a.jpg"), b"foto").unwrap();
+    let remote = "/home/ftpprueba/programada";
+    let mut session = setup.open(setup.params(Protocol::Sftp, 2222)).await;
+    let names = ["programada".to_owned()];
+    let mut lease = session.browse().await.unwrap();
+    let _ = ops::delete(lease.client(), "/home/ftpprueba", &names).await;
+    lease.finish(Ok(())).unwrap();
+    session.mkdir(remote).await.unwrap();
+    session.mkdir(&format!("{remote}/sobra")).await.unwrap();
+
+    let sites = Sites::open(data.join("sitios.json"));
+    let site: Site = serde_json::from_value(serde_json::json!({
+        "id": "", "name": "Pruebas", "protocol": Protocol::Sftp, "host": "127.0.0.1", "port": 2222,
+        "user": "ftpprueba", "keyFile": null, "remoteDir": null, "localDir": null,
+    }))
+    .unwrap();
+    let site = sites.save(site, Some(PASSWORD.into())).unwrap();
+    let task = |name: &str, local_dir: &Path, since: i64| Task {
+        id: name.into(),
+        name: name.into(),
+        site: site.id.clone(),
+        local_dir: local_dir.into(),
+        remote_dir: remote.into(),
+        mode: Mode::Upload,
+        delete_extra: true,
+        when: When::Every { minutes: 60 },
+        enabled: true,
+        since,
+        last: None,
+    };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    let write = |tasks: &[Task]| {
+        std::fs::write(data.join("programadas.json"), serde_json::to_vec(tasks).unwrap()).unwrap();
+    };
+    let schedule = Schedule::open(data.join("programadas.json"));
+    let last = |name: &str| schedule.get(name).unwrap().last;
+
+    // Sin haber confirmado nunca la identidad del servidor no se conecta.
+    write(&[task("Web", &local, 0)]);
+    let failures = background::work(&data).await;
+    assert!(failures.len() == 1 && failures[0].1.contains("identidad"), "{failures:?}");
+    std::fs::copy(setup.temp.path().join("confianza.json"), data.join("servidores-conocidos.json")).unwrap();
+
+    // Una que falla no impide las demás, y la que no toca se queda como estaba.
+    write(&[task("Web", &local, 0), task("Mala", &setup.temp.path().join("no existe"), 0), task("Luego", &local, now)]);
+    let failures = background::work(&data).await;
+    assert!(failures.len() == 1 && failures[0].0 == "Mala", "{failures:?}");
+    let web = last("Web").unwrap();
+    assert!(web.ok && web.text == "3 cambios hechos", "{web:?}");
+    assert!(last("Luego").is_none() && schedule.due().is_empty());
+    session = setup.open(setup.params(Protocol::Sftp, 2222)).await;
+    let mut found: Vec<_> = session.list(remote).await.unwrap().1.into_iter().map(|e| e.name).collect();
+    found.sort();
+    assert_eq!(found, ["fotos", "índice.html"]);
+    assert_eq!(session.list(&format!("{remote}/fotos")).await.unwrap().1[0].size, 4);
+    assert!(std::fs::read_to_string(data.join("historial.jsonl")).unwrap().contains("índice.html"));
+    assert!(!data.join("cola.json").exists());
+
+    // Si vuelve a fallar no se avisa otra vez.
+    let mut again = schedule.all();
+    again.iter_mut().for_each(|t| t.since = 0);
+    write(&again);
+    assert!(background::work(&data).await.is_empty());
+    assert_eq!(last("Web").unwrap().text, "Sin cambios que copiar");
+    assert!(!last("Mala").unwrap().ok);
+    sites.delete(&site.id).unwrap();
 }

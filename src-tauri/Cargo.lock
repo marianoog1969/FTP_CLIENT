@@ -469,11 +469,12 @@ dependencies = [
 
 [[package]]
 name = "cliente-ftp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "argon2",
  "async-trait",
  "base64 0.22.1",
+ "dirs",
  "encoding_rs",
  "futures-util",
  "jiff",

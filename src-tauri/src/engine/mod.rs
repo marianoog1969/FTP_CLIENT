@@ -139,12 +139,15 @@ pub trait RemoteClient: Send {
     async fn quit(&mut self);
 }
 
+/// Recibe las líneas del registro de una conexión.
+pub type Log = Arc<dyn Fn(String) + Send + Sync>;
+
 /// Datos que comparten todas las conexiones de una misma sesión.
 #[derive(Clone)]
 pub struct Context {
     pub params: ConnectParams,
     pub trust: Arc<TrustStore>,
-    pub log: Arc<dyn Fn(String) + Send + Sync>,
+    pub log: Log,
     pub limits: Arc<Limits>,
     pub proxy: Option<proxy::Proxy>,
     /// El servidor no usa UTF-8 en los nombres (solo FTP).
@@ -155,7 +158,7 @@ impl Context {
     pub fn new(
         params: ConnectParams,
         trust: Arc<TrustStore>,
-        log: Arc<dyn Fn(String) + Send + Sync>,
+        log: Log,
     ) -> Self {
         Self { params, trust, log, limits: Arc::default(), proxy: None, legacy_names: Arc::default() }
     }

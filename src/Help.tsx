@@ -191,7 +191,16 @@ const CHAPTERS: { title: string; body: ReactNode }[] = [
         <ul>
           <li>El sitio necesita tener la contraseña guardada.</li>
           <li>
-            Solo se hacen con el programa abierto. Si a su hora estaba cerrado, se hacen al abrirlo.
+            Se hacen aunque el programa esté cerrado. El equipo tiene que estar encendido y con tu
+            sesión iniciada, aunque esté bloqueada. Las que se pasen se hacen en cuanto se pueda.
+          </li>
+          <li>
+            Si una falla con el programa cerrado, Windows te avisa la primera vez. Lo que se copió está
+            en el historial.
+          </li>
+          <li>
+            Si cambias el programa de carpeta, ábrelo una vez para que Windows sepa dónde está. Antes
+            de borrarlo, quita la marca <b>Hacerlas también con el programa cerrado</b>.
           </li>
           <li>No reemplaza los archivos del destino que sean más recientes.</li>
         </ul>

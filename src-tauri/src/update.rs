@@ -156,14 +156,19 @@ pub fn install(current: &str, progress: &dyn Fn(u64, u64)) -> Result<()> {
     result
 }
 
-/// Abre el programa otra vez. Quien llama tiene que cerrar este.
-pub fn relaunch() -> Result<()> {
+/// Dónde está el programa.
+pub fn program() -> Result<PathBuf> {
     let exe = std::env::current_exe().map_err(|e| AppError::other(e.to_string()))?;
     // Tras el cambio de nombre, Windows puede dar la ruta del programa anterior.
-    let exe = match exe.to_string_lossy().strip_suffix(".anterior") {
+    Ok(match exe.to_string_lossy().strip_suffix(".anterior") {
         Some(name) => PathBuf::from(name),
         None => exe,
-    };
+    })
+}
+
+/// Abre el programa otra vez. Quien llama tiene que cerrar este.
+pub fn relaunch() -> Result<()> {
+    let exe = program()?;
     std::process::Command::new(&exe).spawn().map(|_| ()).map_err(|e| local_error(&exe, e))
 }
 

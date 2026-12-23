@@ -50,6 +50,26 @@ pub fn show(window: isize, title: &str, text: &str) {
     });
 }
 
+/// Lo mismo cuando el programa no tiene ventana. Espera a que se pueda leer, porque el mensaje desaparece
+/// al cerrarse el programa.
+#[cfg(windows)]
+pub fn show_alone(title: &str, text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, HWND_MESSAGE};
+    let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+    let none = std::ptr::null_mut();
+    // Un icono de la bandeja necesita una ventana, aunque no se vea.
+    let window = unsafe {
+        CreateWindowExW(0, class.as_ptr(), class.as_ptr(), 0, 0, 0, 0, 0, HWND_MESSAGE, none, none, std::ptr::null())
+    };
+    show(window as isize, title, text);
+    std::thread::sleep(std::time::Duration::from_secs(13));
+}
+
+#[cfg(not(windows))]
+pub fn show_alone(title: &str, text: &str) {
+    show(0, title, text);
+}
+
 #[cfg(not(windows))]
 pub fn show(_window: isize, title: &str, text: &str) {
     println!("{title}: {text}");

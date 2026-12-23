@@ -1,5 +1,6 @@
 pub mod access;
 pub mod archive;
+pub mod background;
 pub mod edit;
 pub mod engine;
 pub mod error;
@@ -29,6 +30,7 @@ pub mod transfer;
 pub mod trust;
 pub mod update;
 pub mod vault;
+pub mod windows_task;
 #[cfg(all(windows, target_env = "gnu"))]
 mod webview_loader;
 
@@ -52,15 +54,16 @@ use local::{Folder, FolderKind};
 use marks::Marks;
 use ops::{Report, Scope};
 use queue::{JobView, Queue, State as JobState};
-use schedule::Schedule;
+use schedule::{Schedule, Turn};
 use session::Session;
 use settings::{Settings, SettingsStore};
 use sites::{Imported, Site, Sites};
 use sync::Comparison;
+use tasks::Means;
 use transfer::{Direction, OnConflict, PlanSummary, Request};
 use trust::TrustStore;
 
-#[cfg(all(windows, target_env = "gnu"))]
+/// El mismo que en tauri.conf.json: da nombre a la carpeta de datos.
 const APP_ID: &str = "es.clienteftp.app";
 const WEBSITE: &str = "https://github.com/marianoog1969/FTP_CLIENT";
 
@@ -83,6 +86,9 @@ struct AppState {
     favorites: Favorites,
     history: Arc<History>,
     schedule: Schedule,
+    turn: Turn,
+    /// Por qué Windows no va a hacer las sincronizaciones con el programa cerrado.
+    background_problem: Mutex<Option<String>>,
     /// Trabajos de la última vez de cada sincronización programada.
     scheduled: Mutex<HashMap<String, Vec<u64>>>,
 }
@@ -94,15 +100,17 @@ impl AppState {
     }
 
     fn context(&self, app: AppHandle, tab: u64, params: ConnectParams) -> Result<Context> {
-        let log = Arc::new(move |line: String| {
-            let _ = app.emit("log", LogLine { tab, line });
-        });
-        let mut ctx = Context::new(params, self.trust.clone(), log);
-        ctx.limits = self.limits.clone();
-        if !ctx.params.direct {
-            ctx.proxy = self.settings.get().proxy()?;
+        self.means().context(params, log_to(app, tab))
+    }
+
+    fn means(&self) -> Means<'_> {
+        Means {
+            trust: &self.trust,
+            sites: &self.sites,
+            settings: &self.settings,
+            limits: &self.limits,
+            queue: &self.queue,
         }
-        Ok(ctx)
     }
 
     /// Conexión con la que seguir un trabajo: la de su pestaña, la de otra con la misma cuenta o
@@ -181,6 +189,13 @@ struct Prepared {
 struct LogLine {
     tab: u64,
     line: String,
+}
+
+/// Registro que se ve en una pestaña.
+fn log_to(app: AppHandle, tab: u64) -> engine::Log {
+    Arc::new(move |line: String| {
+        let _ = app.emit("log", LogLine { tab, line });
+    })
 }
 
 async fn open_session(
@@ -729,6 +744,8 @@ pub fn run() {
                 favorites: Favorites::open(data.join("favoritas.json")),
                 history,
                 schedule: Schedule::open(data.join("programadas.json")),
+                turn: Turn::new(&data),
+                background_problem: Mutex::default(),
                 scheduled: Mutex::default(),
             });
             tauri::async_runtime::spawn(tasks::watch(app.handle().clone()));
@@ -783,6 +800,7 @@ pub fn run() {
             tasks::save_schedule,
             tasks::delete_schedule,
             tasks::run_schedule,
+            tasks::set_background,
             tools::search_files,
             tools::measure_files,
             tools::cancel_task,

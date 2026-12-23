@@ -147,6 +147,8 @@ export interface Settings {
   uploadLimit: number;
   downloadLimit: number;
   notifyFinished: boolean;
+  /** Hace las sincronizaciones programadas también con el programa cerrado. */
+  background: boolean;
   sharedDir: string | null;
   proxy: Proxy | null;
 }
@@ -218,6 +220,16 @@ export interface Task {
   last?: { time: number; ok: boolean; text: string } | null;
   next?: number | null;
   running?: boolean;
+}
+
+export interface Schedule {
+  tasks: Task[];
+  /** Se hacen también con el programa cerrado. */
+  background: boolean;
+  /** Por qué Windows no las va a hacer con el programa cerrado. */
+  problem: string | null;
+  /** Las está haciendo otra copia del programa. */
+  elsewhere: boolean;
 }
 
 export interface About {
@@ -350,9 +362,10 @@ export const api = {
   clearHistory: () => invoke<void>("clear_history"),
   exportHistory: (path: string) => invoke<number>("export_history", { path }),
 
-  listSchedule: () => invoke<Task[]>("list_schedule"),
+  listSchedule: () => invoke<Schedule>("list_schedule"),
   saveSchedule: (task: Task) => invoke<void>("save_schedule", { task }),
   deleteSchedule: (id: string) => invoke<void>("delete_schedule", { id }),
+  setBackground: (on: boolean) => invoke<void>("set_background", { on }),
   runSchedule: (id: string) => invoke<void>("run_schedule", { id }),
 
   prepare: (tab: number, request: TransferRequest) =>
