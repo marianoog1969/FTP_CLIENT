@@ -1,7 +1,18 @@
+pub mod edit;
 pub mod engine;
 pub mod error;
+pub mod filezilla;
+pub mod limits;
 pub mod local;
+pub mod marks;
+pub mod ops;
+pub mod queue;
+mod secrets;
 pub mod session;
+pub mod settings;
+pub mod sites;
+mod store;
+pub mod sync;
 pub mod transfer;
 pub mod trust;
 #[cfg(all(windows, target_env = "gnu"))]
@@ -10,49 +21,105 @@ mod webview_loader;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex, Weak},
 };
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio_util::sync::CancellationToken;
 
+use edit::{EditView, Edits, Uploaded};
 use engine::{ConnectParams, Context, Entry};
 use error::{AppError, Result};
+use limits::Limits;
+use local::{Folder, FolderKind};
+use marks::Marks;
+use ops::{Report, Scope};
+use queue::{JobView, Queue};
 use session::Session;
-use transfer::{Direction, OnConflict, Outcome, Plan, PlanSummary, Request, Snapshot};
+use settings::{Settings, SettingsStore};
+use sites::{Imported, Site, Sites};
+use sync::Comparison;
+use transfer::{OnConflict, PlanSummary, Request};
 use trust::TrustStore;
 
 #[cfg(all(windows, target_env = "gnu"))]
 const APP_ID: &str = "es.clienteftp.app";
+const WEBSITE: &str = "https://github.com/marianoog1969/FTP_CLIENT";
 
 struct AppState {
     trust: Arc<TrustStore>,
-    session: Mutex<Option<Arc<Session>>>,
-    next_id: AtomicU64,
-    plans: Mutex<HashMap<u64, (Arc<Session>, Direction, Plan)>>,
-    running: Mutex<HashMap<u64, CancellationToken>>,
+    sites: Sites,
+    /// Una sesión por pestaña.
+    sessions: Mutex<HashMap<u64, Arc<Session>>>,
+    /// Sesiones abiertas solo para continuar transferencias, por cuenta.
+    detached: Mutex<HashMap<String, Weak<Session>>>,
+    queue: Arc<Queue>,
+    settings: SettingsStore,
+    limits: Arc<Limits>,
+    edits: Arc<Edits>,
+    /// Última comparación de carpetas de cada pestaña.
+    comparisons: Mutex<HashMap<u64, (Arc<Session>, Comparison)>>,
+    comparing: Mutex<HashMap<u64, CancellationToken>>,
 }
 
 impl AppState {
-    fn session(&self) -> Result<Arc<Session>> {
-        self.session
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| AppError::other("No hay ninguna conexión abierta."))
+    fn session(&self, tab: u64) -> Result<Arc<Session>> {
+        let session = self.sessions.lock().unwrap().get(&tab).cloned();
+        session.ok_or_else(|| AppError::other("No hay ninguna conexión abierta."))
     }
 
-    async fn end_session(&self) {
-        for token in self.running.lock().unwrap().values() {
+    fn context(&self, app: AppHandle, tab: u64, params: ConnectParams) -> Context {
+        let log = Arc::new(move |line: String| {
+            let _ = app.emit("log", LogLine { tab, line });
+        });
+        let mut ctx = Context::new(params, self.trust.clone(), log);
+        ctx.limits = self.limits.clone();
+        ctx
+    }
+
+    /// Conexión con la que seguir un trabajo: la de su pestaña, la de otra con la misma cuenta o
+    /// una nueva con la contraseña de un sitio. `None` si el trabajo ya tiene la suya.
+    fn session_for(&self, app: AppHandle, tab: u64, job: u64) -> Result<Option<(u64, Arc<Session>)>> {
+        let (account, has_session) = self.queue.account(job)?;
+        let key = account.server_key();
+        {
+            let sessions = self.sessions.lock().unwrap();
+            let same = |s: &&Arc<Session>| s.ctx.server_key() == key;
+            let own = sessions.get(&tab).filter(same).map(|s| (tab, s.clone()));
+            let other = || sessions.iter().find(|(_, s)| same(s)).map(|(tab, s)| (*tab, s.clone()));
+            if let Some(found) = own.or_else(other) {
+                return Ok(Some(found));
+            }
+        }
+        if has_session {
+            return Ok(None);
+        }
+        let mut detached = self.detached.lock().unwrap();
+        if let Some(session) = detached.get(&key).and_then(Weak::upgrade) {
+            return Ok(Some((0, session)));
+        }
+        let params = self.sites.account(&key).ok_or_else(|| {
+            AppError::other(format!(
+                "Conéctate a {} con el usuario {} y pulsa Reanudar otra vez.",
+                account.host, account.user
+            ))
+        })?;
+        let session = Arc::new(Session::detached(self.context(app, 0, params)));
+        session.set_connections(self.settings.get().connections);
+        detached.insert(key, Arc::downgrade(&session));
+        Ok(Some((0, session)))
+    }
+
+    /// Las transferencias a medias se pausan: conservan sus datos y se pueden reanudar.
+    async fn end_session(&self, tab: u64) {
+        if let Some(token) = self.comparing.lock().unwrap().remove(&tab) {
             token.cancel();
         }
-        self.plans.lock().unwrap().clear();
-        let old = self.session.lock().unwrap().take();
+        self.comparisons.lock().unwrap().remove(&tab);
+        let old = self.sessions.lock().unwrap().remove(&tab);
         if let Some(session) = old {
+            self.queue.pause_session(&session);
             session.close().await;
         }
     }
@@ -79,10 +146,34 @@ struct Prepared {
 }
 
 #[derive(Clone, Serialize)]
-struct TransferProgress {
-    id: u64,
-    #[serde(flatten)]
-    snapshot: Snapshot,
+struct LogLine {
+    tab: u64,
+    line: String,
+}
+
+async fn open_session(
+    app: AppHandle,
+    state: &AppState,
+    tab: u64,
+    params: ConnectParams,
+    accept: Option<String>,
+    start: Option<String>,
+) -> Result<Listing> {
+    state.end_session(tab).await;
+    let ctx = state.context(app, tab, params);
+    if let Some(fingerprint) = accept {
+        state.trust.accept(&ctx.trust_key(), &fingerprint)?;
+    }
+    let (session, mut path, mut entries) = Session::open(ctx).await?;
+    if let Some(start) = start {
+        match session.list(&start).await {
+            Ok(listing) => (path, entries) = listing,
+            Err(e) => (session.ctx.log)(format!("No se puede abrir {start}: {e}")),
+        }
+    }
+    session.set_connections(state.settings.get().connections);
+    state.sessions.lock().unwrap().insert(tab, Arc::new(session));
+    Ok(Listing { path, entries })
 }
 
 /// Conecta y devuelve la carpeta inicial. `accept` es la huella que el usuario acaba de confirmar.
@@ -90,46 +181,232 @@ struct TransferProgress {
 async fn connect(
     app: AppHandle,
     state: State<'_, AppState>,
+    tab: u64,
     params: ConnectParams,
     accept: Option<String>,
 ) -> Result<Listing> {
-    state.end_session().await;
-    let log = Arc::new(move |line: String| {
-        let _ = app.emit("log", line);
-    });
-    let ctx = Context::new(params, state.trust.clone(), log);
-    if let Some(fingerprint) = accept {
-        state.trust.accept(&ctx.trust_key(), &fingerprint)?;
-    }
-    let (session, path, entries) = Session::open(ctx).await?;
-    *state.session.lock().unwrap() = Some(Arc::new(session));
-    Ok(Listing { path, entries })
+    open_session(app, &state, tab, params, accept, None).await
+}
+
+/// Conecta con un sitio guardado. Devuelve `None` si hay que pedir la contraseña.
+#[tauri::command]
+async fn connect_site(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    tab: u64,
+    id: String,
+    password: Option<String>,
+    accept: Option<String>,
+) -> Result<Option<Listing>> {
+    let Some(params) = state.sites.params(&id, password)? else { return Ok(None) };
+    let start = state.sites.list().into_iter().find(|s| s.id == id).and_then(|s| s.remote_dir);
+    open_session(app, &state, tab, params, accept, start).await.map(Some)
 }
 
 #[tauri::command]
-async fn disconnect(state: State<'_, AppState>) -> Result<()> {
-    state.end_session().await;
+async fn disconnect(state: State<'_, AppState>, tab: u64) -> Result<()> {
+    state.end_session(tab).await;
     Ok(())
 }
 
 #[tauri::command]
-async fn list_remote(state: State<'_, AppState>, path: String) -> Result<Listing> {
-    let (path, entries) = state.session()?.list(&path).await?;
+fn list_sites(state: State<'_, AppState>) -> Vec<Site> {
+    state.sites.list()
+}
+
+#[tauri::command]
+fn save_site(state: State<'_, AppState>, site: Site, password: Option<String>) -> Result<Site> {
+    state.sites.save(site, password)
+}
+
+#[tauri::command]
+fn delete_site(state: State<'_, AppState>, id: String) -> Result<()> {
+    state.sites.delete(&id)
+}
+
+/// Archivo de sitios de FileZilla, si está instalado en este equipo.
+#[tauri::command]
+fn filezilla_file(app: AppHandle) -> Option<PathBuf> {
+    let path = app.path().config_dir().ok()?.join("filezilla").join("sitemanager.xml");
+    path.is_file().then_some(path)
+}
+
+#[tauri::command]
+async fn import_sites(state: State<'_, AppState>, path: PathBuf) -> Result<Imported> {
+    state.sites.import(&path)
+}
+
+#[tauri::command]
+async fn export_sites(state: State<'_, AppState>, path: PathBuf) -> Result<usize> {
+    state.sites.export(&path)
+}
+
+#[tauri::command]
+fn get_settings(state: State<'_, AppState>) -> Settings {
+    state.settings.get()
+}
+
+/// Los cambios valen también para lo que ya está en marcha.
+#[tauri::command]
+async fn save_settings(state: State<'_, AppState>, settings: Settings) -> Result<Settings> {
+    let settings = state.settings.set(settings)?;
+    settings.apply(&state.limits);
+    let detached = state.detached.lock().unwrap().values().filter_map(Weak::upgrade).collect::<Vec<_>>();
+    let open = state.sessions.lock().unwrap().values().cloned().collect::<Vec<_>>();
+    for session in detached.iter().chain(&open) {
+        session.set_connections(settings.connections);
+    }
+    Ok(settings)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct About {
+    version: String,
+    data_dir: PathBuf,
+}
+
+#[tauri::command]
+fn about(app: AppHandle) -> Result<About> {
+    let data_dir = app.path().app_local_data_dir().map_err(|e| AppError::other(e.to_string()))?;
+    Ok(About { version: app.package_info().version.to_string(), data_dir })
+}
+
+/// Abre en el Explorador la carpeta con los datos del programa.
+#[tauri::command]
+fn open_data_dir(app: AppHandle) -> Result<()> {
+    edit::show(&about(app)?.data_dir)
+}
+
+/// Abre la página del proyecto. La dirección es fija: la interfaz no puede abrir otras.
+#[tauri::command]
+fn open_website() -> Result<()> {
+    edit::show(Path::new(WEBSITE))
+}
+
+#[tauri::command]
+fn open_downloads() -> Result<()> {
+    edit::show(Path::new(&format!("{WEBSITE}/releases/latest")))
+}
+
+#[tauri::command]
+async fn list_remote(state: State<'_, AppState>, tab: u64, path: String) -> Result<Listing> {
+    let (path, entries) = state.session(tab)?.list(&path).await?;
     Ok(Listing { path, entries })
 }
 
 #[tauri::command]
-async fn make_remote_dir(state: State<'_, AppState>, dir: String, name: String) -> Result<()> {
+async fn make_remote_dir(state: State<'_, AppState>, tab: u64, dir: String, name: String) -> Result<()> {
     check_name(&name)?;
-    state.session()?.mkdir(&engine::join(&dir, &name)).await
+    state.session(tab)?.mkdir(&engine::join(&dir, &name)).await
+}
+
+#[tauri::command]
+async fn rename_remote(
+    state: State<'_, AppState>,
+    tab: u64,
+    dir: String,
+    from: String,
+    to: String,
+) -> Result<()> {
+    check_name(&to)?;
+    let session = state.session(tab)?;
+    let mut lease = session.browse().await?;
+    let result = ops::rename(lease.client(), &engine::join(&dir, &from), &engine::join(&dir, &to)).await;
+    lease.finish(result)
+}
+
+#[tauri::command]
+async fn delete_remote(
+    state: State<'_, AppState>,
+    tab: u64,
+    dir: String,
+    names: Vec<String>,
+) -> Result<Report> {
+    let session = state.session(tab)?;
+    let mut lease = session.browse().await?;
+    let result = ops::delete(lease.client(), &dir, &names).await;
+    lease.finish(result)
+}
+
+#[tauri::command]
+async fn change_permissions(
+    state: State<'_, AppState>,
+    tab: u64,
+    dir: String,
+    names: Vec<String>,
+    mode: u32,
+    scope: Scope,
+) -> Result<Report> {
+    if mode > 0o777 {
+        return Err(AppError::other("Los permisos van de 000 a 777."));
+    }
+    let session = state.session(tab)?;
+    let mut lease = session.browse().await?;
+    let result = ops::chmod(lease.client(), &dir, &names, mode, scope).await;
+    lease.finish(result)
+}
+
+#[tauri::command]
+async fn rename_local(dir: PathBuf, from: String, to: String) -> Result<()> {
+    check_local_name(&to)?;
+    local::rename(&dir, &from, &to)
+}
+
+/// Manda los elementos a la papelera.
+#[tauri::command]
+async fn delete_local(dir: PathBuf, names: Vec<String>) -> Result<()> {
+    if !dir.is_absolute() || names.iter().any(|n| check_name(n).is_err()) {
+        return Err(AppError::other("No se puede borrar eso."));
+    }
+    local::recycle(names.iter().map(|n| dir.join(n)).collect()).await
+}
+
+/// Raíz del árbol de carpetas: las carpetas habituales y las unidades.
+#[tauri::command]
+async fn local_places(app: AppHandle) -> Result<Vec<Folder>> {
+    let paths = app.path();
+    let usual = [
+        ("Escritorio", FolderKind::Desktop, paths.desktop_dir()),
+        ("Descargas", FolderKind::Downloads, paths.download_dir()),
+        ("Documentos", FolderKind::Documents, paths.document_dir()),
+        ("Imágenes", FolderKind::Pictures, paths.picture_dir()),
+        ("Música", FolderKind::Music, paths.audio_dir()),
+        ("Vídeos", FolderKind::Videos, paths.video_dir()),
+    ];
+    let mut places: Vec<Folder> = usual
+        .into_iter()
+        .filter_map(|(name, kind, path)| {
+            let path = path.ok().filter(|p| p.is_dir())?;
+            let path = path.to_string_lossy().into_owned();
+            Some(Folder { name: name.into(), path, expandable: true, kind })
+        })
+        .collect();
+    let drives = tauri::async_runtime::spawn_blocking(|| {
+        local::drives()
+            .into_iter()
+            .map(|path| Folder {
+                name: local::drive_label(&path),
+                path,
+                expandable: true,
+                kind: FolderKind::Drive,
+            })
+            .collect::<Vec<_>>()
+    });
+    places.extend(drives.await.map_err(|e| AppError::other(e.to_string()))?);
+    Ok(places)
+}
+
+#[tauri::command]
+async fn local_folders(path: PathBuf) -> Result<Vec<Folder>> {
+    tauri::async_runtime::spawn_blocking(move || local::folders(&path))
+        .await
+        .map_err(|e| AppError::other(e.to_string()))?
 }
 
 #[tauri::command]
 async fn make_local_dir(dir: PathBuf, name: String) -> Result<()> {
-    check_name(&name)?;
-    if local::safe_name(&name) != name {
-        return Err(AppError::other("Windows no admite ese nombre de carpeta."));
-    }
+    check_local_name(&name)?;
     let path = dir.join(name);
     std::fs::create_dir(&path).map_err(|e| match e.kind() {
         std::io::ErrorKind::AlreadyExists => AppError::other("Ya existe una carpeta con ese nombre."),
@@ -139,7 +416,15 @@ async fn make_local_dir(dir: PathBuf, name: String) -> Result<()> {
 
 fn check_name(name: &str) -> Result<()> {
     if name.trim().is_empty() || matches!(name, "." | "..") || name.contains(['/', '\r', '\n', '\0']) {
-        return Err(AppError::other("Ese nombre de carpeta no es válido."));
+        return Err(AppError::other("Ese nombre no es válido."));
+    }
+    Ok(())
+}
+
+fn check_local_name(name: &str) -> Result<()> {
+    check_name(name)?;
+    if local::safe_name(name) != name {
+        return Err(AppError::other("Windows no admite ese nombre."));
     }
     Ok(())
 }
@@ -186,46 +471,121 @@ fn split_paths(paths: Vec<PathBuf>) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Prepara una transferencia. Queda guardada hasta que se llame a `start_transfer` o a
+/// `remove_transfer`.
 #[tauri::command]
-async fn prepare_transfer(state: State<'_, AppState>, request: Request) -> Result<Prepared> {
-    let session = state.session()?;
-    let plan = transfer::plan(&session, &request).await?;
+async fn prepare_transfer(state: State<'_, AppState>, tab: u64, request: Request) -> Result<Prepared> {
+    let session = state.session(tab)?;
+    let plan = transfer::plan(&session, &state.queue.marks, &request).await?;
     let summary = plan.summary();
-    let id = state.next_id.fetch_add(1, Ordering::Relaxed);
-    state.plans.lock().unwrap().insert(id, (session, request.direction, plan));
+    let label = match &request.names[..] {
+        [name] => name.clone(),
+        names => format!("{} elementos", names.len()),
+    };
+    let id = state.queue.add(tab, session, plan, label, request.target_dir);
     Ok(Prepared { id, summary })
 }
 
 #[tauri::command]
-async fn run_transfer(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    id: u64,
-    on_conflict: OnConflict,
-) -> Result<Outcome> {
-    let (session, direction, plan) = state
-        .plans
-        .lock()
-        .unwrap()
-        .remove(&id)
-        .ok_or_else(|| AppError::other("La transferencia ya no está disponible. Vuelve a intentarlo."))?;
-    let cancel = CancellationToken::new();
-    state.running.lock().unwrap().insert(id, cancel.clone());
-    let report = move |snapshot| {
-        let _ = app.emit("transfer", TransferProgress { id, snapshot });
-    };
-    let outcome = transfer::run(&session, direction, plan, on_conflict, &cancel, &report).await;
-    state.running.lock().unwrap().remove(&id);
-    Ok(outcome)
+async fn start_transfer(state: State<'_, AppState>, id: u64, on_conflict: OnConflict) -> Result<()> {
+    state.queue.start(id, on_conflict).await
 }
 
-/// Cancela una transferencia en curso, en espera o solo preparada.
 #[tauri::command]
-fn cancel_transfer(state: State<'_, AppState>, id: u64) {
-    state.plans.lock().unwrap().remove(&id);
-    if let Some(token) = state.running.lock().unwrap().get(&id) {
+fn list_transfers(state: State<'_, AppState>) -> Vec<JobView> {
+    state.queue.list()
+}
+
+#[tauri::command]
+fn pause_transfer(state: State<'_, AppState>, id: u64) {
+    state.queue.pause(id)
+}
+
+/// Continúa una transferencia pausada o reintenta lo que falló.
+#[tauri::command]
+async fn resume_transfer(app: AppHandle, state: State<'_, AppState>, tab: u64, id: u64) -> Result<()> {
+    let current = state.session_for(app, tab, id)?;
+    state.queue.resume(id, current).await
+}
+
+// Asíncrona porque puede arrancar una tarea de limpieza, y para eso hace falta estar en Tokio.
+#[tauri::command]
+async fn cancel_transfer(app: AppHandle, state: State<'_, AppState>, tab: u64, id: u64) -> Result<()> {
+    let current = state.session_for(app, tab, id).ok().flatten().map(|(_, session)| session);
+    state.queue.cancel(id, current);
+    Ok(())
+}
+
+#[tauri::command]
+fn remove_transfer(state: State<'_, AppState>, id: u64) {
+    state.queue.remove(id)
+}
+
+/// Abre un archivo del servidor en un editor de este equipo.
+#[tauri::command]
+async fn edit_remote(
+    state: State<'_, AppState>,
+    tab: u64,
+    dir: String,
+    name: String,
+    editor: Option<String>,
+) -> Result<()> {
+    let session = state.session(tab)?;
+    let path = state.edits.open(tab, session, &dir, &name).await?;
+    edit::launch(&path, editor.as_deref())
+}
+
+#[tauri::command]
+fn list_edits(state: State<'_, AppState>) -> Vec<EditView> {
+    state.edits.list()
+}
+
+#[tauri::command]
+async fn upload_edit(state: State<'_, AppState>, id: u64, force: bool) -> Result<Uploaded> {
+    state.edits.upload(id, &state.queue.marks, force).await
+}
+
+#[tauri::command]
+fn close_edit(state: State<'_, AppState>, id: u64) {
+    state.edits.close(id)
+}
+
+#[tauri::command]
+async fn compare_folders(state: State<'_, AppState>, tab: u64, request: sync::Request) -> Result<Comparison> {
+    let session = state.session(tab)?;
+    let cancel = CancellationToken::new();
+    if let Some(old) = state.comparing.lock().unwrap().insert(tab, cancel.clone()) {
+        old.cancel();
+    }
+    let found = tokio::select! {
+        found = sync::compare(&session, &state.queue.marks, &request) => found?,
+        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+    };
+    state.comparisons.lock().unwrap().insert(tab, (session, found.clone()));
+    Ok(found)
+}
+
+/// Olvida la comparación de una pestaña, esté en marcha o terminada.
+#[tauri::command]
+fn cancel_compare(state: State<'_, AppState>, tab: u64) {
+    if let Some(token) = state.comparing.lock().unwrap().remove(&tab) {
         token.cancel();
     }
+    state.comparisons.lock().unwrap().remove(&tab);
+}
+
+/// Pone en la cola los elementos elegidos de la última comparación.
+#[tauri::command]
+async fn apply_sync(state: State<'_, AppState>, tab: u64, chosen: Vec<usize>) -> Result<()> {
+    let found = state.comparisons.lock().unwrap().remove(&tab);
+    let (session, found) =
+        found.ok_or_else(|| AppError::other("La comparación ya no está disponible. Repítela."))?;
+    for plan in sync::plans(&found, &chosen)? {
+        let target = found.target(plan.direction);
+        let id = state.queue.add(tab, session.clone(), plan, "Sincronizar".into(), target);
+        state.queue.start(id, OnConflict::Overwrite).await?;
+    }
+    Ok(())
 }
 
 pub fn run() {
@@ -239,30 +599,92 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let data = app.path().app_local_data_dir()?;
+            let handle = app.handle().clone();
+            let queue = Arc::new(Queue::open(
+                data.join("cola.json"),
+                Arc::new(Marks::open(data.join("a-medias.json"))),
+                Arc::new(move |job| {
+                    let _ = handle.emit("transfer", job);
+                }),
+            ));
+            tauri::async_runtime::spawn(queue.clone().autosave());
+            let settings = SettingsStore::open(data.join("ajustes.json"));
+            let limits = Arc::new(Limits::default());
+            settings.get().apply(&limits);
+            let handle = app.handle().clone();
+            let edits = Arc::new(Edits::new(
+                std::env::temp_dir().join("ClienteFTP"),
+                Arc::new(move |edits| {
+                    let _ = handle.emit("edits", edits);
+                }),
+            ));
+            let watched = edits.clone();
+            tauri::async_runtime::spawn(async move { watched.watch().await });
             app.manage(AppState {
                 trust: Arc::new(TrustStore::open(data.join("servidores-conocidos.json"))),
-                session: Mutex::default(),
-                next_id: AtomicU64::new(1),
-                plans: Mutex::default(),
-                running: Mutex::default(),
+                sites: Sites::open(data.join("sitios.json")),
+                sessions: Mutex::default(),
+                detached: Mutex::default(),
+                queue,
+                settings,
+                limits,
+                edits,
+                comparisons: Mutex::default(),
+                comparing: Mutex::default(),
             });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             connect,
+            connect_site,
             disconnect,
+            list_sites,
+            save_site,
+            delete_site,
+            filezilla_file,
+            import_sites,
+            export_sites,
+            get_settings,
+            save_settings,
+            about,
+            open_data_dir,
+            open_website,
+            open_downloads,
             list_remote,
             make_remote_dir,
+            rename_remote,
+            delete_remote,
+            change_permissions,
             make_local_dir,
+            rename_local,
+            delete_local,
             local_start,
+            local_places,
+            local_folders,
             list_local,
             split_paths,
             prepare_transfer,
-            run_transfer,
+            start_transfer,
+            list_transfers,
+            pause_transfer,
+            resume_transfer,
             cancel_transfer,
+            remove_transfer,
+            edit_remote,
+            list_edits,
+            upload_edit,
+            close_edit,
+            compare_folders,
+            cancel_compare,
+            apply_sync,
         ])
-        .run(tauri::generate_context!())
-        .expect("no se ha podido iniciar la ventana");
+        .build(tauri::generate_context!())
+        .expect("no se ha podido iniciar la ventana")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                let _ = app.state::<AppState>().queue.save();
+            }
+        });
 }
 
 #[cfg(windows)]

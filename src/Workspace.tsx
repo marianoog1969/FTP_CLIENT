@@ -1,0 +1,631 @@
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { useCallback, useEffect, useRef, useState, type PointerEvent } from "react";
+import type { Draft } from "./Activity";
+import {
+  api,
+  asError,
+  errorText,
+  isOpen,
+  type ConnectParams,
+  type Direction,
+  type Job,
+  type Listing,
+  type OnConflict,
+  type Prepared,
+  type Scope,
+  type Site,
+  type TransferRequest,
+  type Untrusted,
+} from "./api";
+import {
+  ConfirmDialog,
+  ConflictDialog,
+  NameDialog,
+  NameList,
+  parsePermissions,
+  PasswordDialog,
+  PermissionsDialog,
+  ProblemsDialog,
+  TrustDialog,
+} from "./Dialogs";
+import { FilePane } from "./FilePane";
+import { FolderTree } from "./FolderTree";
+import { count } from "./format";
+import { Icon } from "./Icon";
+import { childPath, other, remoteParent, type Side } from "./paths";
+import { PROTOCOLS, type Server } from "./protocols";
+import { StartPage } from "./StartPage";
+import { SyncDialog } from "./SyncDialog";
+
+interface PaneState extends Listing {
+  loading: boolean;
+  busy: string | null;
+  error: string | null;
+}
+
+type Dialog =
+  | { type: "trust"; info: Untrusted; retry: (accept: string) => void }
+  | { type: "password"; site: Site; error: string | null }
+  | { type: "conflict"; prepared: Prepared; answer: (choice: OnConflict | null) => void }
+  | { type: "folder"; side: Side }
+  | { type: "rename"; side: Side; name: string }
+  | { type: "delete"; side: Side; names: string[] }
+  | { type: "permissions"; names: string[] }
+  | { type: "problems"; title: string; problems: string[] }
+  | { type: "sync" }
+  | null;
+
+/** Estado de una pestaña que interesa fuera de ella. */
+export interface TabInfo {
+  server: Server | null;
+  busy: boolean;
+}
+
+interface Props {
+  tab: number;
+  visible: boolean;
+  editor: string;
+  onInfo: (tab: number, info: TabInfo) => void;
+  onLog: (tab: number, line: string) => void;
+  onDraft: (key: number, draft: Draft | null) => void;
+}
+
+const EMPTY: PaneState = { path: "", entries: [], loading: false, busy: null, error: null };
+const TREE = "ancho-arbol";
+/** Se ha cambiado algo en el servidor desde fuera de la pestaña que lleva en `detail`. */
+export const REMOTE_CHANGED = "servidor-cambiado";
+let nextDraft = 1;
+
+export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft }: Props) {
+  const [panes, setPanes] = useState<Record<Side, PaneState>>({ local: EMPTY, remote: EMPTY });
+  const [selection, setSelection] = useState<Record<Side, string[]>>({ local: [], remote: [] });
+  const [drives, setDrives] = useState<string[]>([]);
+  const [server, setServer] = useState<Server | null>(null);
+  const [connecting, setConnecting] = useState(false);
+  const [connectError, setConnectError] = useState<string | null>(null);
+  const [dialog, setDialog] = useState<Dialog>(null);
+  const [tree, setTree] = useState(() => Number(localStorage.getItem(TREE) ?? 210));
+
+  const panesRef = useRef(panes);
+  panesRef.current = panes;
+  const connected = useRef(false);
+  connected.current = server !== null;
+  const alive = useRef(true);
+  // Descarta las respuestas que llegan después de haber ido a otra carpeta.
+  const visit = useRef({ local: 0, remote: 0 });
+  const asking = useRef<Promise<unknown>>(Promise.resolve());
+
+  const patchPane = useCallback((side: Side, patch: Partial<PaneState>) => {
+    setPanes((p) => ({ ...p, [side]: { ...p[side], ...patch } }));
+  }, []);
+
+  const select = useCallback((side: Side, names: string[]) => {
+    setSelection((s) => ({ ...s, [side]: names }));
+  }, []);
+
+  const load = useCallback(
+    async (side: Side, request: () => Promise<Listing>) => {
+      const turn = ++visit.current[side];
+      patchPane(side, { loading: true, error: null });
+      try {
+        const listing = await request();
+        if (turn !== visit.current[side]) return;
+        const moved = listing.path !== panesRef.current[side].path;
+        patchPane(side, { ...listing, loading: false });
+        if (moved) select(side, []);
+        else {
+          const names = new Set(listing.entries.map((e) => e.name));
+          setSelection((s) => ({ ...s, [side]: s[side].filter((n) => names.has(n)) }));
+        }
+      } catch (e) {
+        if (turn !== visit.current[side]) return;
+        patchPane(side, { loading: false, error: errorText(e) });
+      }
+    },
+    [patchPane, select],
+  );
+
+  const goTo = useCallback(
+    (side: Side, path: string) =>
+      load(side, () => (side === "local" ? api.listLocal(path) : api.listRemote(tab, path))),
+    [load, tab],
+  );
+
+  const goUp = useCallback(
+    (side: Side) => {
+      const { path } = panesRef.current[side];
+      return load(side, () =>
+        side === "local" ? api.listLocal(path, true) : api.listRemote(tab, remoteParent(path)),
+      );
+    },
+    [load, tab],
+  );
+
+  const refresh = useCallback((side: Side) => goTo(side, panesRef.current[side].path), [goTo]);
+
+  useEffect(() => {
+    void api.localStart().then((first) => {
+      setDrives(first.drives);
+      if (panesRef.current.local.path === "") void goTo("local", first.path);
+    });
+  }, [goTo]);
+
+  // Al cerrar la pestaña se cierra su conexión, aunque estuviera a medio abrir.
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+      void api.disconnect(tab);
+    };
+  }, [tab]);
+
+  useEffect(() => {
+    onInfo(tab, { server, busy: connecting });
+  }, [tab, server, connecting, onInfo]);
+
+  // Cuando una transferencia acaba o se detiene, su carpeta de destino ha cambiado.
+  useEffect(() => {
+    const stop = listen<Job>("transfer", ({ payload: job }) => {
+      if (job.state !== "paused" && isOpen(job)) return;
+      if (job.direction === "download") void refresh("local");
+      else if (job.tab === tab && connected.current) void refresh("remote");
+    });
+    return () => void stop.then((f) => f());
+  }, [tab, refresh]);
+
+  useEffect(() => {
+    const changed = (e: Event) => {
+      if ((e as CustomEvent<number>).detail === tab && connected.current) void refresh("remote");
+    };
+    window.addEventListener(REMOTE_CHANGED, changed);
+    return () => window.removeEventListener(REMOTE_CHANGED, changed);
+  }, [tab, refresh]);
+
+  /** Parte común de conectar a mano y desde un sitio. */
+  const enter = useCallback(
+    async (next: Server, request: () => Promise<Listing | null>, onError: (e: unknown) => boolean) => {
+      setConnecting(true);
+      setConnectError(null);
+      try {
+        const listing = await request();
+        if (!alive.current) {
+          void api.disconnect(tab);
+          return false;
+        }
+        if (!listing) return false;
+        visit.current.remote++;
+        patchPane("remote", { ...EMPTY, ...listing });
+        select("remote", []);
+        setServer(next);
+        return true;
+      } catch (e) {
+        if (alive.current && !onError(e)) {
+          setConnectError(errorText(e));
+          onLog(tab, errorText(e));
+        }
+        return false;
+      } finally {
+        setConnecting(false);
+      }
+    },
+    [onLog, patchPane, select, tab],
+  );
+
+  const connect = useCallback(
+    async (params: ConnectParams, accept: string | null = null) => {
+      // La contraseña no se guarda en la interfaz.
+      const { protocol, host, user } = params;
+      await enter({ protocol, host, user, site: null }, () => api.connect(tab, params, accept), (e) => {
+        const info = asError(e);
+        if (info.kind !== "untrusted") return false;
+        setDialog({ type: "trust", info, retry: (accept) => void connect(params, accept) });
+        return true;
+      });
+    },
+    [enter, tab],
+  );
+
+  const connectSite = useCallback(
+    async (
+      site: Site,
+      password: string | null = null,
+      remember = false,
+      accept: string | null = null,
+    ): Promise<void> => {
+      const request = async () => {
+        const listing = await api.connectSite(tab, site.id, password, accept);
+        if (!listing) setDialog({ type: "password", site, error: null });
+        return listing;
+      };
+      const { protocol, host, user, name } = site;
+      const entered = await enter({ protocol, host, user, site: name }, request, (e) => {
+        const info = asError(e);
+        if (info.kind === "untrusted") {
+          const retry = (accept: string) => void connectSite(site, password, remember, accept);
+          setDialog({ type: "trust", info, retry });
+          return true;
+        }
+        if (info.kind === "auth") {
+          setDialog({ type: "password", site, error: info.message });
+          return true;
+        }
+        return false;
+      });
+      if (!entered) return;
+      if (site.localDir) void goTo("local", site.localDir);
+      if (remember && password) {
+        await api.saveSite(site, password).catch((e) => onLog(tab, errorText(e)));
+      }
+    },
+    [enter, goTo, onLog, tab],
+  );
+
+  const disconnect = useCallback(async () => {
+    visit.current.remote++;
+    setServer(null);
+    patchPane("remote", EMPTY);
+    select("remote", []);
+    await api.disconnect(tab);
+    onLog(tab, "Desconectado");
+  }, [onLog, patchPane, select, tab]);
+
+  const transfer = useCallback(
+    async (request: TransferRequest) => {
+      if (!connected.current || request.names.length === 0) return;
+      const { direction, names } = request;
+      const key = nextDraft++;
+      const label = names.length === 1 ? names[0]! : count(names.length, "elemento", "elementos");
+      onDraft(key, { key, direction, label, error: null });
+      try {
+        const prepared = await api.prepare(tab, request);
+        let mode: OnConflict | null = "overwrite";
+        if (prepared.conflicts.length > 0) {
+          // Si dos transferencias tienen que preguntar, lo hacen por turnos.
+          const question = asking.current.then(() =>
+            new Promise<OnConflict | null>((answer) =>
+              setDialog({ type: "conflict", prepared, answer }),
+            ).finally(() => setDialog(null)),
+          );
+          asking.current = question;
+          mode = await question;
+        }
+        if (mode === null) await api.remove(prepared.id);
+        else await api.start(prepared.id, mode);
+        onDraft(key, null);
+      } catch (e) {
+        onDraft(key, { key, direction, label, error: errorText(e) });
+      }
+    },
+    [onDraft, tab],
+  );
+
+  const send = useCallback(
+    (from: Side, names: string[], target?: string) => {
+      const direction: Direction = from === "local" ? "upload" : "download";
+      return transfer({
+        direction,
+        sourceDir: panesRef.current[from].path,
+        names,
+        targetDir: target ?? panesRef.current[other(from)].path,
+      });
+    },
+    [transfer],
+  );
+
+  // Archivos arrastrados desde el Explorador de Windows.
+  const [dropping, setDropping] = useState(false);
+  useEffect(() => {
+    if (!visible) return;
+    const stop = getCurrentWebview().onDragDropEvent(async ({ payload }) => {
+      if (payload.type === "leave") return setDropping(false);
+      const x = payload.position.x / window.devicePixelRatio;
+      const y = payload.position.y / window.devicePixelRatio;
+      const target = document.elementFromPoint(x, y);
+      const over = target?.closest("[data-pane=remote]") != null && connected.current;
+      setDropping(over && payload.type !== "drop");
+      if (!over || payload.type !== "drop") return;
+      const targetDir =
+        target?.closest<HTMLElement>("[data-path]")?.dataset.path ?? panesRef.current.remote.path;
+      const groups = new Map<string, string[]>();
+      for (const [dir, name] of await api.splitPaths(payload.paths)) {
+        groups.set(dir, [...(groups.get(dir) ?? []), name]);
+      }
+      for (const [sourceDir, names] of groups) {
+        await transfer({ direction: "upload", sourceDir, names, targetDir });
+      }
+    });
+    return () => void stop.then((f) => f());
+  }, [transfer, visible]);
+
+  const createFolder = async (side: Side, name: string) => {
+    const { path } = panes[side];
+    await (side === "local" ? api.makeLocalDir(path, name) : api.makeRemoteDir(tab, path, name));
+    setDialog(null);
+    await refresh(side);
+    select(side, [name]);
+  };
+
+  const rename = async (side: Side, from: string, to: string) => {
+    const { path } = panes[side];
+    await (side === "local" ? api.renameLocal(path, from, to) : api.renameRemote(tab, path, from, to));
+    setDialog(null);
+    await refresh(side);
+    select(side, [to]);
+  };
+
+  /** Hace algo largo sobre un panel y enseña lo que haya fallado. */
+  const work = async (side: Side, busy: string, title: string, action: () => Promise<string[]>) => {
+    patchPane(side, { busy });
+    let problems: string[];
+    try {
+      problems = await action();
+    } catch (e) {
+      problems = [errorText(e)];
+    }
+    patchPane(side, { busy: null });
+    if (problems.length > 0) setDialog({ type: "problems", title, problems });
+    if (side === "local" || connected.current) await refresh(side);
+  };
+
+  const remove = (side: Side, names: string[]) => {
+    const { path } = panes[side];
+    setDialog(null);
+    void work(side, "Borrando…", "No se ha borrado todo", async () => {
+      if (side === "remote") return (await api.deleteRemote(tab, path, names)).problems;
+      await api.deleteLocal(path, names);
+      return [];
+    });
+  };
+
+  const changePermissions = async (names: string[], mode: number, scope: Scope) => {
+    const report = await api.changePermissions(tab, panes.remote.path, names, mode, scope);
+    setDialog(
+      report.problems.length > 0
+        ? { type: "problems", title: "No se han cambiado todos los permisos", problems: report.problems }
+        : null,
+    );
+    await refresh("remote");
+  };
+
+  const edit = (name: string) =>
+    void work("remote", `Abriendo ${name}…`, `No se puede editar ${name}`, async () => {
+      await api.edit(tab, panes.remote.path, name, editor || null);
+      return [];
+    });
+
+  const resizeTree = (event: PointerEvent) => {
+    const from = event.clientX;
+    let width = tree;
+    const move = (e: globalThis.PointerEvent) => {
+      width = Math.min(480, Math.max(120, tree + e.clientX - from));
+      setTree(width);
+    };
+    const end = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", end);
+      window.removeEventListener("pointercancel", end);
+      localStorage.setItem(TREE, String(width));
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", end);
+    window.addEventListener("pointercancel", end);
+  };
+  const toggleTree = () => {
+    const width = tree > 0 ? 0 : 210;
+    setTree(width);
+    localStorage.setItem(TREE, String(width));
+  };
+
+  const localHead = (
+    <>
+      <Icon name="computer" />
+      <h2>Este equipo</h2>
+      <span className="gap" />
+      <button
+        type="button"
+        className="tool"
+        title={tree > 0 ? "Ocultar el árbol de carpetas" : "Mostrar el árbol de carpetas"}
+        aria-label="Árbol de carpetas"
+        aria-pressed={tree > 0}
+        onClick={toggleTree}
+      >
+        <Icon name="tree" />
+      </button>
+    </>
+  );
+  const unsafe = server?.protocol === "ftp";
+  const remoteHead = server && (
+    <>
+      <Icon name="server" />
+      <h2 title={`${server.user}@${server.host}`}>{server.site ?? server.host}</h2>
+      <span
+        className={`safety${unsafe ? " unsafe" : ""}`}
+        title={unsafe ? "La contraseña y los archivos viajan sin cifrar" : "Conexión cifrada"}
+      >
+        <Icon name={unsafe ? "unlock" : "lock"} />
+        {PROTOCOLS[server.protocol].label}
+      </span>
+      <span className="account">
+        {server.user}@{server.host}
+      </span>
+      <button type="button" onClick={() => setDialog({ type: "sync" })}>
+        <Icon name="sync" />
+        Sincronizar
+      </button>
+      <button type="button" onClick={() => void disconnect()}>
+        Desconectar
+      </button>
+    </>
+  );
+
+  /** Los envíos salen del centro: la flecha y el color dicen hacia qué lado va la copia. */
+  const sendButton = (from: Side) => {
+    const names = selection[from];
+    const verb = from === "local" ? "Subir" : "Bajar";
+    return (
+      <button
+        type="button"
+        className={`send to-${other(from)}`}
+        disabled={names.length === 0}
+        title={names.length === 0 ? `Selecciona algo para ${verb.toLowerCase()}` : undefined}
+        onClick={() => void send(from, names)}
+      >
+        <Icon name={from === "local" ? "upload" : "download"} />
+        {verb}
+      </button>
+    );
+  };
+
+  const pane = (side: Side) => (
+    <FilePane
+      side={side}
+      {...panes[side]}
+      title={side === "local" ? "Este equipo" : (server?.site ?? server?.host ?? "Servidor")}
+      active={side === "local" || server !== null}
+      // El árbol ya enseña las unidades.
+      drives={side === "local" && tree === 0 ? drives : []}
+      dropping={side === "remote" && dropping}
+      selected={selection[side]}
+      onSelect={(names) => select(side, names)}
+      onGo={(path) => void goTo(side, path)}
+      onOpen={(name) => void goTo(side, childPath(panes[side].path, name))}
+      onUp={() => void goUp(side)}
+      onRefresh={() => void refresh(side)}
+      onNewFolder={() => setDialog({ type: "folder", side })}
+      onRename={(name) => setDialog({ type: "rename", side, name })}
+      onDelete={(names) => setDialog({ type: "delete", side, names })}
+      onEdit={side === "remote" ? edit : undefined}
+      onPermissions={
+        side === "remote" ? (names) => setDialog({ type: "permissions", names }) : undefined
+      }
+      onSend={(names, target) => void send(side, names, target)}
+      canSend={server !== null}
+      head={side === "local" ? localHead : remoteHead}
+      aside={
+        side === "local" &&
+        tree > 0 && (
+          <>
+            <div className="tree-box" style={{ width: tree }}>
+              <FolderTree
+                path={panes.local.path}
+                entries={panes.local.entries}
+                onGo={(path) => void goTo("local", path)}
+              />
+            </div>
+            <div className="splitter" onPointerDown={resizeTree} />
+          </>
+        )
+      }
+    />
+  );
+
+  const close = () => setDialog(null);
+  return (
+    <div className="workspace" hidden={!visible}>
+      {server ? (
+        <main className="panes">
+          {pane("local")}
+          <div className="channel">
+            {sendButton("local")}
+            {sendButton("remote")}
+          </div>
+          {pane("remote")}
+        </main>
+      ) : (
+        <StartPage
+          visible={visible}
+          connecting={connecting}
+          error={connectError}
+          onSite={(site) => void connectSite(site)}
+          onConnect={(params) => void connect(params)}
+        />
+      )}
+
+      {dialog?.type === "trust" && (
+        <TrustDialog
+          info={dialog.info}
+          onReject={close}
+          onAccept={() => {
+            close();
+            dialog.retry(dialog.info.fingerprint);
+          }}
+        />
+      )}
+      {dialog?.type === "password" && (
+        <PasswordDialog
+          site={dialog.site.name}
+          usesKey={dialog.site.keyFile !== null}
+          error={dialog.error}
+          onClose={close}
+          onSubmit={(password, remember) => {
+            close();
+            void connectSite(dialog.site, password, remember);
+          }}
+        />
+      )}
+      {dialog?.type === "conflict" && (
+        <ConflictDialog prepared={dialog.prepared} onAnswer={dialog.answer} />
+      )}
+      {dialog?.type === "folder" && (
+        <NameDialog
+          title="Nueva carpeta"
+          action="Crear carpeta"
+          onClose={close}
+          onSubmit={(name) => createFolder(dialog.side, name)}
+        />
+      )}
+      {dialog?.type === "rename" && (
+        <NameDialog
+          title="Cambiar nombre"
+          action="Cambiar nombre"
+          initial={dialog.name}
+          onClose={close}
+          onSubmit={(name) => rename(dialog.side, dialog.name, name)}
+        />
+      )}
+      {dialog?.type === "delete" && (
+        <ConfirmDialog
+          title={
+            dialog.names.length === 1
+              ? `¿Borrar ${dialog.names[0]}?`
+              : `¿Borrar ${dialog.names.length} elementos?`
+          }
+          action={dialog.side === "local" ? "Mandar a la papelera" : "Borrar del servidor"}
+          danger
+          onClose={close}
+          onConfirm={() => remove(dialog.side, dialog.names)}
+        >
+          {dialog.names.length > 1 && <NameList names={dialog.names} />}
+          <p>
+            {dialog.side === "local"
+              ? "Podrás recuperarlo desde la papelera de Windows."
+              : "Se borra también el contenido de las carpetas. En el servidor no hay papelera: no se puede deshacer."}
+          </p>
+        </ConfirmDialog>
+      )}
+      {dialog?.type === "permissions" && (
+        <PermissionsDialog
+          names={dialog.names}
+          initial={parsePermissions(
+            panes.remote.entries.find((e) => e.name === dialog.names[0])?.permissions ?? null,
+          )}
+          hasFolders={panes.remote.entries.some((e) => e.kind === "dir" && dialog.names.includes(e.name))}
+          onClose={close}
+          onSubmit={(mode, scope) => changePermissions(dialog.names, mode, scope)}
+        />
+      )}
+      {dialog?.type === "problems" && (
+        <ProblemsDialog title={dialog.title} problems={dialog.problems} onClose={close} />
+      )}
+      {dialog?.type === "sync" && (
+        <SyncDialog
+          tab={tab}
+          localDir={panes.local.path}
+          remoteDir={panes.remote.path}
+          onClose={close}
+        />
+      )}
+    </div>
+  );
+}

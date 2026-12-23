@@ -1,5 +1,6 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -7,12 +8,15 @@ import {
   type KeyboardEvent,
   type MouseEvent,
   type PointerEvent,
+  type ReactNode,
 } from "react";
 import type { Entry } from "./api";
 import { bytes, count, when } from "./format";
-import { Icon } from "./Icon";
-
-export type Side = "local" | "remote";
+import { matcher } from "./filter";
+import { fileIcon, Icon } from "./Icon";
+import { Menu, type MenuItem } from "./Menu";
+import { PathBar } from "./PathBar";
+import { childPath, type Side } from "./paths";
 
 type SortKey = "name" | "size" | "modified";
 
@@ -22,6 +26,8 @@ interface Props {
   path: string;
   entries: Entry[];
   loading: boolean;
+  /** Operación en marcha sobre esta carpeta, como «Borrando…». */
+  busy: string | null;
   error: string | null;
   active: boolean;
   canSend: boolean;
@@ -34,10 +40,20 @@ interface Props {
   onUp: () => void;
   onRefresh: () => void;
   onNewFolder: () => void;
-  onSend: (names: string[], folder?: string) => void;
+  onRename: (name: string) => void;
+  onDelete: (names: string[]) => void;
+  /** Solo en el servidor. */
+  onEdit?: (name: string) => void;
+  onPermissions?: (names: string[]) => void;
+  /** Envía al otro lado; `target` es la carpeta de destino si no es la que está abierta. */
+  onSend: (names: string[], target?: string) => void;
+  /** Cabecera del panel. */
+  head: ReactNode;
+  /** Va a la izquierda de la lista. */
+  aside?: ReactNode;
 }
 
-const ROW = 28;
+const ROW = 30;
 const collator = new Intl.Collator("es", { numeric: true, sensitivity: "base" });
 
 function sorted(entries: Entry[], key: SortKey, descending: boolean): Entry[] {
@@ -57,13 +73,21 @@ export function FilePane(props: Props) {
     key: "name",
     descending: false,
   });
-  const [typedPath, setTypedPath] = useState(path);
   const [cursor, setCursor] = useState(0);
   const anchor = useRef(0);
   const [ghost, setGhost] = useState<{ x: number; y: number; names: string[] } | null>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number; names: string[] } | null>(null);
   const scroller = useRef<HTMLDivElement>(null);
+  // `null` si no se está filtrando.
+  const [filter, setFilter] = useState<string | null>(null);
+  const filterInput = useRef<HTMLInputElement>(null);
 
-  const rows = useMemo(() => sorted(entries, sort.key, sort.descending), [entries, sort]);
+  const all = useMemo(() => sorted(entries, sort.key, sort.descending), [entries, sort]);
+  const rows = useMemo(() => {
+    if (!filter?.trim()) return all;
+    const matches = matcher(filter);
+    return all.filter((e) => matches(e.name));
+  }, [all, filter]);
   const chosen = useMemo(() => new Set(selected), [selected]);
   const virtual = useVirtualizer({
     count: rows.length,
@@ -73,11 +97,26 @@ export function FilePane(props: Props) {
   });
 
   useEffect(() => {
-    setTypedPath(path);
     setCursor(0);
     anchor.current = 0;
     scroller.current?.scrollTo({ top: 0 });
+    setFilter(null);
   }, [path]);
+
+  // Lo que el filtro esconde deja de estar seleccionado: no se borra ni se copia nada sin verlo.
+  useEffect(() => {
+    const visible = new Set(rows.map((e) => e.name));
+    if (selected.some((name) => !visible.has(name))) onSelect(selected.filter((n) => visible.has(n)));
+  }, [rows, selected, onSelect]);
+
+  const toggleFilter = () => {
+    if (filter === null) setFilter("");
+    else closeFilter();
+  };
+  const closeFilter = () => {
+    setFilter(null);
+    scroller.current?.focus();
+  };
 
   const range = (from: number, to: number) =>
     rows.slice(Math.min(from, to), Math.max(from, to) + 1).map((e) => e.name);
@@ -120,6 +159,8 @@ export function FilePane(props: Props) {
     } else if (event.key === "Enter" && rows[cursor]) activate(rows[cursor]);
     else if (event.key === "Backspace") props.onUp();
     else if (event.key === "F5") props.onRefresh();
+    else if (event.key === "F2" && selected.length === 1) props.onRename(selected[0]!);
+    else if (event.key === "Delete" && selected.length > 0) props.onDelete(selected);
     else if (event.key === "a" && event.ctrlKey) onSelect(rows.map((e) => e.name));
     else return;
     event.preventDefault();
@@ -143,7 +184,7 @@ export function FilePane(props: Props) {
       const under = document.elementFromPoint(e.clientX, e.clientY);
       const pane = under?.closest<HTMLElement>("[data-pane]");
       if (!pane || pane.dataset.pane === side) return null;
-      return under?.closest<HTMLElement>("[data-folder]") ?? pane;
+      return under?.closest<HTMLElement>("[data-path]") ?? pane;
     };
     const move = (e: globalThis.PointerEvent) => {
       if (!dragging && Math.hypot(e.clientX - start.x, e.clientY - start.y) < 6) return;
@@ -159,7 +200,7 @@ export function FilePane(props: Props) {
       mark(null);
       setGhost(null);
       const drop = dragging && e ? target(e) : null;
-      if (drop) onSend(names, drop.dataset.folder);
+      if (drop) onSend(names, drop.dataset.path);
     };
     const cancel = () => finish();
     const escape = (e: globalThis.KeyboardEvent) => {
@@ -170,6 +211,8 @@ export function FilePane(props: Props) {
     window.addEventListener("pointercancel", cancel);
     window.addEventListener("keydown", escape);
   };
+
+  const closeMenu = useCallback(() => setMenu(null), []);
 
   const header = (key: SortKey, label: string) => (
     <button
@@ -183,6 +226,47 @@ export function FilePane(props: Props) {
     </button>
   );
 
+  const openMenu = (event: MouseEvent, index: number | null) => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (!active) return;
+    let names: string[] = [];
+    if (index !== null) {
+      const { name } = rows[index]!;
+      names = chosen.has(name) ? selected : [name];
+      setCursor(index);
+      anchor.current = index;
+    }
+    onSelect(names);
+    setMenu({ x: event.clientX, y: event.clientY, names });
+  };
+
+  const menuGroups = (names: string[]): MenuItem[][] => {
+    const only = names.length === 1 ? entries.find((e) => e.name === names[0]) : undefined;
+    const general: MenuItem[] = [
+      { label: "Nueva carpeta…", run: props.onNewFolder },
+      { label: "Actualizar", keys: "F5", run: props.onRefresh },
+    ];
+    if (names.length === 0) return [general];
+    const { onEdit, onPermissions } = props;
+    const transfer: MenuItem[] = [{ label: verb, disabled: !canSend, run: () => onSend(names) }];
+    if (only && only.kind !== "file")
+      transfer.unshift({ label: "Abrir", run: () => props.onOpen(only.name) });
+    if (onEdit && only && only.kind !== "dir")
+      transfer.push({ label: "Editar", run: () => onEdit(only.name) });
+    const change: MenuItem[] = [
+      {
+        label: "Cambiar nombre…",
+        keys: "F2",
+        disabled: !only,
+        run: () => props.onRename(names[0]!),
+      },
+    ];
+    if (onPermissions) change.push({ label: "Permisos…", run: () => onPermissions(names) });
+    change.push({ label: "Borrar…", keys: "Supr", danger: true, run: () => props.onDelete(names) });
+    return [transfer, change, general];
+  };
+
   const selectedSize = rows.reduce((sum, e) => sum + (chosen.has(e.name) ? e.size : 0), 0);
   const verb = side === "local" ? "Subir" : "Bajar";
 
@@ -191,19 +275,25 @@ export function FilePane(props: Props) {
       className={`pane ${side}${props.dropping ? " drop-target" : ""}`}
       data-pane={side}
       aria-label={props.title}
+      onKeyDown={(e) => {
+        if (e.key !== "f" || !e.ctrlKey || !active) return;
+        e.preventDefault();
+        setFilter((f) => f ?? "");
+        filterInput.current?.select();
+      }}
     >
-      <div className="pane-head">
-        <h2>{props.title}</h2>
+      <div className="pane-head">{props.head}</div>
+      <div className="path">
         <button
           type="button"
-          className="send"
-          disabled={!canSend || selected.length === 0}
-          onClick={() => onSend(selected)}
+          className="tool"
+          title="Subir un nivel"
+          aria-label="Subir un nivel"
+          disabled={!active}
+          onClick={props.onUp}
         >
-          {verb}
+          <Icon name="up" />
         </button>
-      </div>
-      <div className="path">
         {props.drives.length > 1 && (
           <select
             aria-label="Unidad"
@@ -216,114 +306,162 @@ export function FilePane(props: Props) {
             ))}
           </select>
         )}
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            props.onGo(typedPath.trim());
-          }}
+        <PathBar path={path} disabled={!active} onGo={props.onGo} />
+        <button
+          type="button"
+          className="tool"
+          title="Filtrar por nombre (Ctrl+F)"
+          aria-label="Filtrar por nombre"
+          aria-pressed={filter !== null}
+          disabled={!active}
+          onClick={toggleFilter}
         >
-          <input
-            aria-label="Carpeta"
-            spellCheck={false}
-            disabled={!active}
-            value={typedPath}
-            onChange={(e) => setTypedPath(e.target.value)}
-            onBlur={() => setTypedPath(path)}
-          />
-        </form>
-        <button type="button" className="tool" title="Subir un nivel" aria-label="Subir un nivel" disabled={!active} onClick={props.onUp}>
-          <Icon name="up" />
+          <Icon name="search" />
         </button>
-        <button type="button" className="tool" title="Actualizar (F5)" aria-label="Actualizar" disabled={!active} onClick={props.onRefresh}>
+        <button
+          type="button"
+          className="tool"
+          title="Actualizar (F5)"
+          aria-label="Actualizar"
+          disabled={!active}
+          onClick={props.onRefresh}
+        >
           <Icon name="refresh" />
         </button>
-        <button type="button" className="tool" title="Nueva carpeta" aria-label="Nueva carpeta" disabled={!active} onClick={props.onNewFolder}>
+        <button
+          type="button"
+          className="tool"
+          title="Nueva carpeta"
+          aria-label="Nueva carpeta"
+          disabled={!active}
+          onClick={props.onNewFolder}
+        >
           <Icon name="newFolder" />
         </button>
       </div>
 
-      <div className="columns">
-        {header("name", "Nombre")}
-        {header("size", "Tamaño")}
-        {header("modified", "Modificado")}
-        {side === "remote" && <span className="col-permissions">Permisos</span>}
-      </div>
+      {filter !== null && (
+        <div className="filter">
+          <input
+            ref={filterInput}
+            autoFocus
+            type="text"
+            spellCheck={false}
+            aria-label="Filtrar por nombre"
+            placeholder="Parte del nombre, o *.jpg"
+            value={filter}
+            onChange={(e) => {
+              setFilter(e.target.value);
+              setCursor(0);
+              anchor.current = 0;
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") closeFilter();
+              else if (e.key === "ArrowDown" || e.key === "Enter") scroller.current?.focus();
+              else return;
+              e.preventDefault();
+            }}
+          />
+          <button type="button" onClick={closeFilter}>
+            Quitar el filtro
+          </button>
+        </div>
+      )}
 
-      <div
-        ref={scroller}
-        className="rows"
-        role="listbox"
-        aria-multiselectable="true"
-        aria-label={`Archivos de ${props.title}`}
-        aria-busy={props.loading}
-        aria-activedescendant={rows[cursor] ? `${side}-${cursor}` : undefined}
-        tabIndex={0}
-        onKeyDown={keyDown}
-        onClick={(e) => e.target === e.currentTarget && onSelect([])}
-      >
-        {props.error && (
-          <div className="empty" role="alert">
-            <p>{props.error}</p>
-            <button type="button" onClick={props.onRefresh}>
-              Reintentar
-            </button>
+      <div className="pane-body">
+        {props.aside}
+        <div className="list">
+          <div className="columns">
+            {header("name", "Nombre")}
+            {header("size", "Tamaño")}
+            {header("modified", "Modificado")}
+            {side === "remote" && <span className="col-permissions">Permisos</span>}
           </div>
-        )}
-        {!active && (
-          <div className="empty">
-            <p>Conecta con un servidor para ver aquí sus archivos.</p>
+
+          <div
+            ref={scroller}
+            className="rows"
+            role="listbox"
+            aria-multiselectable="true"
+            aria-label={`Archivos de ${props.title}`}
+            aria-busy={props.loading || props.busy !== null}
+            aria-activedescendant={rows[cursor] ? `${side}-${cursor}` : undefined}
+            tabIndex={0}
+            onKeyDown={keyDown}
+            onClick={(e) => e.target === e.currentTarget && onSelect([])}
+            onContextMenu={(e) => openMenu(e, null)}
+          >
+            {props.error && (
+              <div className="empty" role="alert">
+                <p>{props.error}</p>
+                <button type="button" onClick={props.onRefresh}>
+                  Reintentar
+                </button>
+              </div>
+            )}
+            {active && !props.error && !props.loading && rows.length === 0 && (
+              <div className="empty">
+                <p>{all.length > 0 ? "Ningún nombre coincide con el filtro." : "Esta carpeta está vacía."}</p>
+              </div>
+            )}
+            {!props.error && (
+              <div style={{ height: virtual.getTotalSize(), position: "relative" }}>
+                {virtual.getVirtualItems().map(({ index, start }) => {
+                  const entry = rows[index]!;
+                  const folder = entry.kind !== "file";
+                  return (
+                    <div
+                      key={entry.name}
+                      id={`${side}-${index}`}
+                      role="option"
+                      aria-selected={chosen.has(entry.name)}
+                      className={`row${index === cursor ? " cursor" : ""}${entry.hidden ? " dim" : ""}`}
+                      data-path={entry.kind === "dir" ? childPath(path, entry.name) : undefined}
+                      style={{ transform: `translateY(${start}px)`, height: ROW }}
+                      onPointerDown={(e) => startDrag(e, entry.name)}
+                      onClick={(e) => click(e, index)}
+                      onDoubleClick={() => activate(entry)}
+                      onContextMenu={(e) => openMenu(e, index)}
+                    >
+                      <span className="col-name" title={entry.name}>
+                        <Icon name={folder ? "folder" : fileIcon(entry.name)} />
+                        <span>{entry.name}</span>
+                        {entry.isLink && <em>enlace</em>}
+                      </span>
+                      <span className="col-size">{folder ? "" : bytes(entry.size)}</span>
+                      <span className="col-modified">{when(entry.modified)}</span>
+                      {side === "remote" && (
+                        <span className="col-permissions">{entry.permissions}</span>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
-        )}
-        {active && !props.error && !props.loading && rows.length === 0 && (
-          <div className="empty">
-            <p>Esta carpeta está vacía.</p>
-          </div>
-        )}
-        {!props.error && (
-          <div style={{ height: virtual.getTotalSize(), position: "relative" }}>
-            {virtual.getVirtualItems().map(({ index, start }) => {
-              const entry = rows[index]!;
-              const folder = entry.kind !== "file";
-              return (
-                <div
-                  key={entry.name}
-                  id={`${side}-${index}`}
-                  role="option"
-                  aria-selected={chosen.has(entry.name)}
-                  className={`row${index === cursor ? " cursor" : ""}${entry.hidden ? " dim" : ""}`}
-                  data-folder={entry.kind === "dir" ? entry.name : undefined}
-                  style={{ transform: `translateY(${start}px)`, height: ROW }}
-                  onPointerDown={(e) => startDrag(e, entry.name)}
-                  onClick={(e) => click(e, index)}
-                  onDoubleClick={() => activate(entry)}
-                >
-                  <span className="col-name" title={entry.name}>
-                    <Icon name={folder ? "folder" : "file"} />
-                    <span>{entry.name}</span>
-                    {entry.isLink && <em>enlace</em>}
-                  </span>
-                  <span className="col-size">{folder ? "" : bytes(entry.size)}</span>
-                  <span className="col-modified">{when(entry.modified)}</span>
-                  {side === "remote" && <span className="col-permissions">{entry.permissions}</span>}
-                </div>
-              );
-            })}
-          </div>
-        )}
+        </div>
       </div>
 
       <footer>
-        {props.loading
-          ? "Cargando…"
-          : active &&
-            (selected.length > 0
-              ? `${count(selected.length, "seleccionado", "seleccionados")}, ${bytes(selectedSize)}`
-              : count(rows.length, "elemento", "elementos"))}
+        {props.busy ??
+          (props.loading
+            ? "Cargando…"
+            : active &&
+              (selected.length > 0
+                ? `${count(selected.length, "seleccionado", "seleccionados")}, ${bytes(selectedSize)}`
+                : rows.length < all.length
+                  ? `${rows.length} de ${count(all.length, "elemento", "elementos")}`
+                  : count(rows.length, "elemento", "elementos")))}
       </footer>
+
+      {menu && <Menu x={menu.x} y={menu.y} groups={menuGroups(menu.names)} onClose={closeMenu} />}
 
       {ghost && (
         <div className={`ghost ${side}`} style={{ left: ghost.x + 14, top: ghost.y + 10 }}>
-          {verb} {ghost.names.length === 1 ? ghost.names[0] : count(ghost.names.length, "elemento", "elementos")}
+          {verb}{" "}
+          {ghost.names.length === 1
+            ? ghost.names[0]
+            : count(ghost.names.length, "elemento", "elementos")}
         </div>
       )}
     </section>

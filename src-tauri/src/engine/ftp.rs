@@ -22,14 +22,21 @@ use suppaftp::{
 use tokio::{io::AsyncWriteExt, net::TcpStream};
 
 use super::{
-    copy, download_error, millis, network_error, open_tcp, upload_error, Context, CopyError, Entry,
-    EntryKind, Progress, Protocol, RemoteClient, CONNECT_TIMEOUT, STALL_TIMEOUT,
+    copy, download_error, millis, network_error, open_partial, open_source, open_tcp, parent, permission_text,
+    upload_error, Context, CopyError, Entry, EntryKind, Progress, Protocol, RemoteClient, Stat,
+    CONNECT_TIMEOUT, STALL_TIMEOUT,
 };
-use crate::error::{local_error, AppError, Result, TrustSubject};
+use crate::{
+    error::{local_error, AppError, Result, TrustSubject},
+    limits::Limits,
+};
 
 pub struct FtpClient {
     stream: AsyncRustlsFtpStream,
+    limits: Arc<Limits>,
     has_mlsd: bool,
+    /// Órdenes con las que probar a fijar la fecha de un archivo.
+    set_time: &'static [&'static str],
 }
 
 impl FtpClient {
@@ -127,7 +134,9 @@ impl FtpClient {
         }
         stream.transfer_type(FileType::Binary).await.map_err(ftp_error)?;
         ctx.log("Sesión iniciada");
-        Ok(Self { stream, has_mlsd })
+        // MDTM con fecha no es estándar, pero vsftpd y otros solo entienden esa forma.
+        let set_time: &[&str] = if has("MFMT") { &["MFMT"] } else { &["MDTM"] };
+        Ok(Self { stream, limits: ctx.limits.clone(), has_mlsd, set_time })
     }
 
     async fn read_listing(&mut self) -> Result<Vec<Entry>> {
@@ -161,10 +170,35 @@ impl FtpClient {
     }
 }
 
+/// ProFTPD y Pure-FTPd describen los enlaces con un tipo propio que suppaftp no reconoce.
+fn normalize_link(line: &str) -> std::borrow::Cow<'_, str> {
+    let Some((facts, name)) = line.split_once("; ") else { return line.into() };
+    let is_link = |f: &str| {
+        let f = f.to_ascii_lowercase();
+        f.starts_with("type=os.unix=slink") || f.starts_with("type=os.unix=symlink")
+    };
+    if !facts.split(';').any(is_link) {
+        return line.into();
+    }
+    let facts: Vec<&str> = facts.split(';').map(|f| if is_link(f) { "type=link" } else { f }).collect();
+    format!("{}; {name}", facts.join(";")).into()
+}
+
+/// Permisos de una línea MLSD (`UNIX.mode=0644`).
+fn mlsd_permissions(line: &str) -> Option<String> {
+    let (facts, _) = line.split_once("; ")?;
+    let mode = facts.split(';').find_map(|f| {
+        let (key, value) = f.split_once('=')?;
+        key.eq_ignore_ascii_case("unix.mode").then_some(value)
+    })?;
+    u32::from_str_radix(mode, 8).ok().map(permission_text)
+}
+
 fn parse_line<E>(
     line: &str,
     parse: impl Fn(&str) -> std::result::Result<suppaftp::list::File, E>,
 ) -> Option<Entry> {
+    let line = &normalize_link(line);
     let file = parse(line).ok()?;
     let name = file.name().to_owned();
     // Un nombre con barra no es un nombre: podría sacar una descarga de su carpeta.
@@ -184,7 +218,7 @@ fn parse_line<E>(
         is_link: file.is_symlink(),
         size: file.size() as u64,
         modified: millis(file.modified()),
-        permissions: is_posix.then(|| first[1..10].to_owned()),
+        permissions: if is_posix { Some(first[1..10].to_owned()) } else { mlsd_permissions(line) },
     })
 }
 
@@ -209,16 +243,97 @@ impl RemoteClient for FtpClient {
         self.stream.rm(path).await.map_err(ftp_error)
     }
 
-    async fn download(&mut self, remote: &str, local: &Path, progress: Progress<'_>) -> Result<u64> {
+    async fn remove_dir(&mut self, path: &str) -> Result<()> {
+        // Hay servidores que no dejan borrar la carpeta en la que se está.
+        self.stream.cwd(parent(path)).await.map_err(ftp_error)?;
+        self.stream.rmdir(path).await.map_err(ftp_error)
+    }
+
+    async fn rename(&mut self, from: &str, to: &str) -> Result<()> {
+        self.stream.rename(from, to).await.map_err(ftp_error)
+    }
+
+    async fn chmod(&mut self, path: &str, mode: u32) -> Result<()> {
+        let command = format!("SITE CHMOD {mode:03o} {path}");
+        match self.stream.custom_command(command, &[Status::CommandOk, Status::RequestedFileActionOk]).await {
+            Ok(_) => Ok(()),
+            Err(FtpError::UnexpectedResponse(r))
+                if matches!(r.status, Status::BadCommand | Status::NotImplemented | Status::NotImplementedParameter) =>
+            {
+                Err(AppError::other("Este servidor no permite cambiar los permisos."))
+            }
+            Err(e) => Err(ftp_error(e)),
+        }
+    }
+
+    async fn stat(&mut self, path: &str) -> Result<Option<Stat>> {
+        let size = match self.stream.size(path).await {
+            Ok(size) => size as u64,
+            Err(e) => return lost_or(ftp_error(e), None),
+        };
+        let modified = match self.stream.mdtm(path).await {
+            Ok(time) => jiff::tz::TimeZone::UTC.to_timestamp(time).ok().map(|t| t.as_millisecond()),
+            Err(e) => lost_or(ftp_error(e), None)?,
+        };
+        Ok(Some(Stat { size, modified }))
+    }
+
+    async fn set_modified(&mut self, path: &str, modified: i64) -> Result<()> {
+        let Some(command) = self.set_time.first() else { return Ok(()) };
+        let Ok(time) = jiff::Timestamp::from_millisecond(modified) else { return Ok(()) };
+        let command = format!("{command} {} {path}", time.strftime("%Y%m%d%H%M%S"));
+        match self.stream.custom_command(command, &[Status::File, Status::RequestedFileActionOk]).await {
+            Ok(_) => Ok(()),
+            Err(FtpError::UnexpectedResponse(r)) if r.status != Status::NotAvailable => {
+                // No lo admite: no se vuelve a intentar en esta conexión.
+                self.set_time = &[];
+                Ok(())
+            }
+            Err(e) => Err(ftp_error(e)),
+        }
+    }
+
+    fn exact_times(&self) -> bool {
+        self.has_mlsd
+    }
+
+    fn hides_links(&self) -> bool {
+        self.has_mlsd
+    }
+
+    async fn read_tail(&mut self, path: &str, offset: u64) -> Result<Vec<u8>> {
+        self.stream.resume_transfer(offset as usize).await.map_err(ftp_error)?;
+        let mut data = self.stream.retr_as_stream(path).await.map_err(resume_error)?;
+        let mut tail = Vec::new();
+        match copy(&mut data, &mut tail, None, &|_| {}).await {
+            Err(CopyError::Read(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
+            Err(CopyError::Read(e) | CopyError::Write(e)) => return Err(network_error(e)),
+            Ok(_) => {}
+        }
+        with_stall(data.finish()).await?;
+        Ok(tail)
+    }
+
+    async fn download(
+        &mut self,
+        remote: &str,
+        local: &Path,
+        offset: u64,
+        progress: Progress<'_>,
+    ) -> Result<u64> {
         let expected = self.stream.size(remote).await.ok().map(|s| s as u64);
-        let mut file = tokio::fs::File::create(local).await.map_err(|e| local_error(local, e))?;
-        let mut data = self.stream.retr_as_stream(remote).await.map_err(ftp_error)?;
-        let received = std::sync::atomic::AtomicU64::new(0);
+        let mut file = open_partial(local, offset).await?;
+        if offset > 0 {
+            self.stream.resume_transfer(offset as usize).await.map_err(ftp_error)?;
+        }
+        let to_error = if offset > 0 { resume_error } else { ftp_error };
+        let mut data = self.stream.retr_as_stream(remote).await.map_err(to_error)?;
+        let received = std::sync::atomic::AtomicU64::new(offset);
         let count = |n: u64| {
             received.fetch_add(n, Ordering::Relaxed);
             progress(n);
         };
-        match copy(&mut data, &mut file, &count).await {
+        match copy(&mut data, &mut file, Some(&self.limits.download), &count).await {
             Ok(_) => {}
             // Bastantes servidores FTPS cierran sin despedirse. La respuesta final y el
             // tamaño dicen si el archivo ha llegado entero.
@@ -229,6 +344,8 @@ impl RemoteClient for FtpClient {
         file.flush().await.map_err(|e| local_error(local, e))?;
         let total = received.into_inner();
         match expected {
+            // El servidor ha ignorado el punto de partida y lo ha mandado entero.
+            Some(size) if offset > 0 && size < total => Err(AppError::CannotResume),
             Some(size) if size != total => Err(AppError::lost(format!(
                 "La descarga ha quedado incompleta: han llegado {total} de {size} bytes."
             ))),
@@ -236,12 +353,31 @@ impl RemoteClient for FtpClient {
         }
     }
 
-    async fn upload(&mut self, local: &Path, remote: &str, progress: Progress<'_>) -> Result<u64> {
-        let mut file = tokio::fs::File::open(local).await.map_err(|e| local_error(local, e))?;
-        let mut data = self.stream.put_with_stream(remote).await.map_err(ftp_error)?;
-        match copy(&mut file, &mut data, progress).await {
+    async fn upload(
+        &mut self,
+        local: &Path,
+        remote: &str,
+        offset: u64,
+        progress: Progress<'_>,
+    ) -> Result<u64> {
+        let mut file = open_source(local, offset).await?;
+        if offset > 0 {
+            self.stream.resume_transfer(offset as usize).await.map_err(ftp_error)?;
+        }
+        let to_error = if offset > 0 { resume_error } else { ftp_error };
+        let mut data = self.stream.put_with_stream(remote).await.map_err(to_error)?;
+        match copy(&mut file, &mut data, Some(&self.limits.upload), progress).await {
             Ok(total) => {
                 with_stall(data.finish()).await?;
+                let total = offset + total;
+                if offset > 0 {
+                    // Si el servidor ha ignorado el punto de partida, el tamaño lo delata.
+                    match self.stream.size(remote).await {
+                        Ok(size) if size as u64 == total => {}
+                        Ok(_) | Err(FtpError::UnexpectedResponse(_)) => return Err(AppError::CannotResume),
+                        Err(e) => return Err(ftp_error(e)),
+                    }
+                }
                 Ok(total)
             }
             Err(CopyError::Write(e)) => {
@@ -267,6 +403,22 @@ async fn with_stall<F: std::future::Future<Output = suppaftp::FtpResult<()>>>(fi
         .await
         .map_err(|_| network_error(std::io::ErrorKind::TimedOut.into()))?
         .map_err(ftp_error)
+}
+
+/// Una negativa del servidor vale como respuesta; una conexión caída, no.
+fn lost_or<T>(error: AppError, value: T) -> Result<T> {
+    if error.is_lost() {
+        Err(error)
+    } else {
+        Ok(value)
+    }
+}
+
+fn resume_error(error: FtpError) -> AppError {
+    match error {
+        FtpError::UnexpectedResponse(r) if r.status != Status::NotAvailable => AppError::CannotResume,
+        e => ftp_error(e),
+    }
 }
 
 fn ftp_error(error: FtpError) -> AppError {
@@ -438,4 +590,12 @@ mod tests {
         assert!(parse_line("type=file;size=1;modify=20240101000000; ../../x", ListParser::parse_mlsd).is_none());
     }
 
+    #[test]
+    fn reads_links_and_permissions_from_mlsd() {
+        let mlsd = |line| parse_line(line, ListParser::parse_mlsd).unwrap();
+        let link = mlsd("modify=20240101000000;type=OS.unix=slink:/srv/www;UNIX.mode=0777; www; 2");
+        assert_eq!((link.name.as_str(), link.kind), ("www; 2", EntryKind::Link));
+        let file = mlsd("modify=20240101000000;size=3;type=file;UNIX.mode=0640; a.txt");
+        assert_eq!(file.permissions.as_deref(), Some("rw-r-----"));
+    }
 }
