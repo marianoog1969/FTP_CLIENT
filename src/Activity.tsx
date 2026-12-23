@@ -4,6 +4,7 @@ import { api, canRetry, isOpen, type Direction, type Edit, type Job } from "./ap
 import { History } from "./History";
 import { bytes, count, duration } from "./format";
 import { Icon } from "./Icon";
+import { idea } from "./ideas";
 
 /** Transferencia que todavía se está preparando o que no ha llegado a la cola. */
 export interface Draft {
@@ -36,7 +37,8 @@ export function Activity(props: Props) {
   const before = useRef(0);
   useEffect(() => {
     if (total > before.current && before.current === 0) {
-      setExpanded(true);
+      // Con el progreso en la barra no hace falta abrir la lista.
+      if (!idea(38) || edits.length > 0) setExpanded(true);
       setTab(edits.length > 0 ? "edits" : "jobs");
     }
     before.current = total;
@@ -80,7 +82,7 @@ export function Activity(props: Props) {
         {tabButton("edits", "Edición", edits.length)}
         {tabButton("history", "Historial", 0)}
         {tabButton("log", "Registro", 0)}
-        <span className="gap" />
+        {idea(38) && active.length > 0 ? <Overall jobs={active} /> : <span className="gap" />}
         {tab === "jobs" && active.length > 0 && (
           <button type="button" onClick={() => active.forEach((j) => void api.pause(j.id))}>
             Pausar todo
@@ -190,6 +192,30 @@ export function Activity(props: Props) {
         </div>
       )}
     </section>
+  );
+}
+
+/** Progreso de todo lo que está en marcha, a la vista aunque la lista esté plegada. */
+function Overall({ jobs }: { jobs: Job[] }) {
+  const sum = (of: (p: NonNullable<Job["progress"]>) => number) =>
+    jobs.reduce((total, j) => total + (j.progress ? of(j.progress) : 0), 0);
+  const [done, total, speed] = [sum((p) => p.bytesDone), sum((p) => p.bytesTotal), sum((p) => p.speed ?? 0)];
+  const ratio = total > 0 ? done / total : 0;
+  const [first] = jobs;
+  const what = jobs.length === 1 ? first!.label : count(jobs.length, "transferencia", "transferencias");
+  const details = [
+    `${Math.floor(ratio * 100)} %`,
+    ...(speed > 0 ? [`${bytes(speed)}/s`, `quedan ${duration((total - done) / speed)}`] : []),
+  ];
+  return (
+    <div className={`overall job ${jobs.every((j) => j.direction === "download") ? "download" : "upload"}`}>
+      <Icon name={first!.direction} />
+      <strong>{what}</strong>
+      <div className="track" role="progressbar" aria-label="Progreso total" aria-valuenow={Math.round(ratio * 100)}>
+        <div style={{ transform: `scaleX(${ratio})` }} />
+      </div>
+      <span>{details.join(" · ")}</span>
+    </div>
   );
 }
 

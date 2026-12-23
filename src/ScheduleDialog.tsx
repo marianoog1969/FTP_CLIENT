@@ -4,6 +4,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { api, errorText, type Schedule, type Site, type SyncMode, type Task } from "./api";
 import { Modal } from "./Dialogs";
 import { when } from "./format";
+import { idea } from "./ideas";
 import { SYNC_MODES } from "./SyncDialog";
 
 const DAYS = ["L", "M", "X", "J", "V", "S", "D"];
@@ -212,6 +213,8 @@ export function ScheduleDialog({ draft, onClose }: Props) {
   );
 }
 
+const STEPS = ["Carpetas", "Qué hacer", "Cuándo", "Resumen"];
+
 interface FormProps {
   initial: Task;
   sites: Site[];
@@ -222,6 +225,11 @@ interface FormProps {
 
 function TaskForm({ initial, sites, problem, onSave, onCancel }: FormProps) {
   const [task, setTask] = useState(initial);
+  // Por pasos solo se ve uno; si no, el formulario entero.
+  const steps = idea(43);
+  const [step, setStep] = useState(0);
+  const shows = (n: number) => !steps || step === n;
+  const last = !steps || step === STEPS.length - 1;
   const set = (patch: Partial<Task>) => setTask((t) => ({ ...t, ...patch }));
   const site = sites.find((s) => s.id === task.site);
   const { when } = task;
@@ -233,13 +241,27 @@ function TaskForm({ initial, sites, problem, onSave, onCancel }: FormProps) {
   };
   const submit = (event: FormEvent) => {
     event.preventDefault();
+    if (!last) return setStep(step + 1);
     void onSave({ ...task, name });
   };
 
   return (
     <Modal title={task.id ? "Cambiar la sincronización" : "Programar una sincronización"} onClose={onCancel}>
       <form className="form" onSubmit={submit}>
-        <label>
+        {steps && (
+          <ol className="steps">
+            {STEPS.map((label, i) => (
+              <li key={label} aria-current={i === step ? "step" : undefined} className={i < step ? "past" : undefined}>
+                <button type="button" disabled={i >= step} onClick={() => setStep(i)}>
+                  <b>{i + 1}</b>
+                  {label}
+                </button>
+              </li>
+            ))}
+          </ol>
+        )}
+        {steps && step === 3 && <Summary task={task} site={site} />}
+        {(!steps || step === 3) && <label>
           Nombre
           <input
             autoFocus
@@ -247,7 +269,8 @@ function TaskForm({ initial, sites, problem, onSave, onCancel }: FormProps) {
             value={task.name}
             onChange={(e) => set({ name: e.target.value })}
           />
-        </label>
+        </label>}
+        {shows(0) && <>
         <label>
           Sitio
           <select
@@ -297,7 +320,27 @@ function TaskForm({ initial, sites, problem, onSave, onCancel }: FormProps) {
             onChange={(e) => set({ remoteDir: e.target.value })}
           />
         </label>
-        <label>
+        </>}
+        {shows(1) && <>
+        {steps ? (
+          <fieldset className="choices">
+            {(Object.keys(SYNC_MODES) as SyncMode[]).map((mode) => (
+              <label key={mode} className="check">
+                <input
+                  type="radio"
+                  name="mode"
+                  checked={task.mode === mode}
+                  disabled={site?.readOnly && mode !== "download"}
+                  onChange={() => set({ mode })}
+                />
+                <span>
+                  <strong>{SYNC_MODES[mode].label}</strong>
+                  {SYNC_MODES[mode].detail}
+                </span>
+              </label>
+            ))}
+          </fieldset>
+        ) : <label>
           Qué hacer
           <select value={task.mode} onChange={(e) => set({ mode: e.target.value as SyncMode })}>
             {(Object.keys(SYNC_MODES) as SyncMode[]).map((mode) => (
@@ -306,7 +349,7 @@ function TaskForm({ initial, sites, problem, onSave, onCancel }: FormProps) {
               </option>
             ))}
           </select>
-        </label>
+        </label>}
         {task.mode !== "both" && (
           <label className="check">
             <input
@@ -319,6 +362,8 @@ function TaskForm({ initial, sites, problem, onSave, onCancel }: FormProps) {
               : "Mandar a la papelera lo que ya no esté en el servidor."}
           </label>
         )}
+        </>}
+        {shows(2) && <>
         <label>
           Cuándo
           <select
@@ -384,12 +429,18 @@ function TaskForm({ initial, sites, problem, onSave, onCancel }: FormProps) {
             </div>
           </div>
         )}
-        <p className="hint">
+        </>}
+        <p className="hint" hidden={steps && step !== 1}>
           Nunca reemplaza un archivo del destino que sea más reciente: esos quedan para hacerlos a
           mano.
         </p>
         {problem}
         <div className="actions">
+          {steps && step > 0 && (
+            <button type="button" className="first" onClick={() => setStep(step - 1)}>
+              Atrás
+            </button>
+          )}
           <button type="button" onClick={onCancel}>
             Cancelar
           </button>
@@ -398,10 +449,43 @@ function TaskForm({ initial, sites, problem, onSave, onCancel }: FormProps) {
             className="primary"
             disabled={when.kind === "daily" && when.days.length === 0}
           >
-            Guardar
+            {!last ? "Siguiente" : steps ? "Programar" : "Guardar"}
           </button>
         </div>
       </form>
     </Modal>
+  );
+}
+
+/** Lo que va a pasar, dicho entero antes de guardarlo. */
+function Summary({ task, site }: { task: Task; site: Site | undefined }) {
+  const deletes = task.deleteExtra && task.mode !== "both";
+  const up = task.mode === "upload";
+  const what = {
+    upload: "Subirá al servidor lo que sea nuevo o haya cambiado en este equipo.",
+    download: "Bajará a este equipo lo que sea nuevo o haya cambiado en el servidor.",
+    both: "Copiará en los dos sentidos lo que sea nuevo o haya cambiado.",
+  }[task.mode];
+  return (
+    <dl className="summary">
+      <dt>Cuándo</dt>
+      <dd>{describe(task)}</dd>
+      <dt>{up || task.mode === "both" ? "Desde" : "Hacia"}</dt>
+      <dd>Este equipo, {task.localDir}</dd>
+      <dt>{up ? "Hacia" : task.mode === "both" ? "Y desde" : "Desde"}</dt>
+      <dd>
+        {site?.name}, {task.remoteDir}
+      </dd>
+      <dt>Qué hará</dt>
+      <dd>{what}</dd>
+      <dt>Borrar</dt>
+      <dd className={deletes && up ? "bad" : undefined}>
+        {!deletes
+          ? "No borrará nada."
+          : up
+            ? "Borrará del servidor lo que ya no esté en este equipo. No se puede deshacer."
+            : "Mandará a la papelera lo que ya no esté en el servidor."}
+      </dd>
+    </dl>
   );
 }

@@ -11,11 +11,12 @@ import {
   type ReactNode,
 } from "react";
 import type { Entry } from "./api";
-import { MARKS, type Marks } from "./compare";
+import { MARK_SIGNS, MARKS, type Marks } from "./compare";
 import { useFileTypes } from "./fileTypes";
 import { matcher } from "./filter";
 import { bytes, count, when } from "./format";
 import { fileIcon, Icon } from "./Icon";
+import { idea } from "./ideas";
 import { Menu, type MenuItem } from "./Menu";
 import { PathBar } from "./PathBar";
 import { childPath, type Side } from "./paths";
@@ -82,6 +83,8 @@ interface Props {
   reveal: { name: string } | null;
   /** Envía al otro lado; `target` es la carpeta de destino si no es la que está abierta. */
   onSend: (names: string[], target?: string) => void;
+  /** Órdenes del panel que van en su menú «Más». */
+  more: MenuItem[];
   /** Cabecera del panel. */
   head: ReactNode;
   /** Va a la izquierda de la lista. */
@@ -357,6 +360,15 @@ export function FilePane(props: Props) {
     return [...(saved.length > 0 ? [saved.map((p) => ({ label: p, run: () => props.onGo(p) }))] : []), [toggle]];
   };
 
+  const moreGroups = (): MenuItem[][] => [
+    [
+      { label: "Nueva carpeta…", disabled: props.locked, run: props.onNewFolder },
+      { label: "Actualizar", keys: "F5", run: props.onRefresh },
+      ...props.more,
+    ],
+    ...(favorites ? favoriteGroups(favorites) : []),
+  ];
+
   const openBelow = (event: MouseEvent, groups: MenuItem[][]) => {
     const box = event.currentTarget.getBoundingClientRect();
     setMenu({ x: box.left, y: box.bottom + 4, groups });
@@ -498,7 +510,7 @@ export function FilePane(props: Props) {
           </select>
         )}
         <PathBar path={path} disabled={!active} onGo={props.onGo} />
-        {favorites && (
+        {favorites && !idea(42) && (
           <button
             type="button"
             className="tool"
@@ -520,6 +532,7 @@ export function FilePane(props: Props) {
           onClick={props.onSearch}
         >
           <Icon name="find" />
+          {idea(41) && "Buscar"}
         </button>
         <button
           type="button"
@@ -531,7 +544,10 @@ export function FilePane(props: Props) {
           onClick={toggleFilter}
         >
           <Icon name="search" />
+          {idea(41) && "Filtrar"}
         </button>
+        {!idea(42) && (
+          <>
         <button
           type="button"
           className="tool"
@@ -552,6 +568,20 @@ export function FilePane(props: Props) {
         >
           <Icon name="newFolder" />
         </button>
+          </>
+        )}
+        {idea(42) && (
+          <button
+            type="button"
+            className="more"
+            aria-haspopup="menu"
+            disabled={!active}
+            onClick={(e) => openBelow(e, moreGroups())}
+          >
+            <Icon name="more" />
+            Más
+          </button>
+        )}
       </div>
 
       {filter !== null && (
@@ -683,7 +713,14 @@ export function FilePane(props: Props) {
                         )}
                         <span>{entry.name}</span>
                         {entry.isLink && <em>enlace</em>}
-                        {mark && <em className="mark">{MARKS[mark]}</em>}
+                        {mark &&
+                          (idea(34) ? (
+                            <em className="sign" title={MARKS[mark]} aria-label={MARKS[mark]}>
+                              {MARK_SIGNS[mark]}
+                            </em>
+                          ) : (
+                            <em className="mark">{MARKS[mark]}</em>
+                          ))}
                       </span>
                       {columns.map((c) => {
                         const text = cell(entry, c.key);

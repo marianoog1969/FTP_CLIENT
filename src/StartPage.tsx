@@ -4,6 +4,8 @@ import { api, errorText, type ConnectParams, type Protocol, type Site } from "./
 import { SITE_COLORS, siteColor } from "./colors";
 import { ExportDialog } from "./ExportDialog";
 import { Icon } from "./Icon";
+import { idea } from "./ideas";
+import { when } from "./format";
 import { ImportDialog } from "./ImportDialog";
 import { PROTOCOLS } from "./protocols";
 
@@ -48,6 +50,22 @@ function readFolded(): string[] {
   }
 }
 
+/** Últimos sitios usados, con la hora, del más reciente al más antiguo. */
+const RECENT = "sitios-recientes";
+const MAX_RECENT = 4;
+type Recent = { id: string; time: number };
+function readRecent(): Recent[] {
+  try {
+    return JSON.parse(localStorage.getItem(RECENT) ?? "[]") as Recent[];
+  } catch {
+    return [];
+  }
+}
+export function addRecent(id: string) {
+  const rest = readRecent().filter((r) => r.id !== id);
+  localStorage.setItem(RECENT, JSON.stringify([{ id, time: Date.now() }, ...rest].slice(0, MAX_RECENT)));
+}
+
 interface Props {
   visible: boolean;
   connecting: boolean;
@@ -77,6 +95,8 @@ export function StartPage({ visible, connecting, error, onSite, onConnect }: Pro
   const [exported, setExported] = useState<string | null>(null);
   const form = useRef<HTMLFormElement>(null);
   const isNew = site.id === "";
+  // La ficha solo sale al editar o al crear uno.
+  const [editing, setEditing] = useState(!idea(37));
 
   const pick = (next: Site) => {
     setSite(next);
@@ -154,6 +174,7 @@ export function StartPage({ visible, connecting, error, onSite, onConnect }: Pro
 
   const enter = (target: Site) => {
     localStorage.setItem(LAST, target.id);
+    addRecent(target.id);
     onSite(target);
   };
 
@@ -207,9 +228,124 @@ export function StartPage({ visible, connecting, error, onSite, onConnect }: Pro
   );
   const message = problem ?? error;
 
+  const importDialogs = (
+    <>
+      {exporting && <ExportDialog onExported={setExported} onClose={() => setExporting(false)} />}
+      {importing && (
+        <ImportDialog
+          onImported={() => {
+            void api.listSites().then((all) => {
+              setSites(all);
+              if (isNew && !dirty && all[0]) pick(all[0]);
+            });
+          }}
+          onClose={() => setImporting(false)}
+        />
+      )}
+    </>
+  );
+
+  if (!editing && ready && sites.length > 0) {
+    const recent = readRecent().flatMap(({ id, time }) => {
+      const found = sites.find((s) => s.id === id);
+      return found ? [{ site: found, time }] : [];
+    });
+    const card = (s: Site, time?: number) => (
+      <div
+        key={s.id}
+        className={`site-card${s.color ? " colored" : ""}${time ? " recent" : ""}`}
+        style={{ "--site": siteColor(s.color) } as CSSProperties}
+      >
+        <button
+          type="button"
+          className="open"
+          title="Doble clic para conectar"
+          disabled={connecting}
+          onDoubleClick={() => enter(s)}
+          onKeyDown={(e) => e.key === "Enter" && enter(s)}
+        >
+          <Icon name={s.protocol === "ftp" ? "unlock" : "server"} />
+          <strong>{s.name}</strong>
+          <span>
+            {s.user}@{s.host}
+          </span>
+          {time && <small>{when(time)}</small>}
+        </button>
+        <button
+          type="button"
+          className="tool"
+          title="Editar los datos del sitio"
+          aria-label={`Editar ${s.name}`}
+          onClick={() => {
+            pick(s);
+            setEditing(true);
+          }}
+        >
+          <Icon name="edit" />
+        </button>
+      </div>
+    );
+    return (
+      <main className="start sites-only">
+        <header>
+          <h1>Sitios</h1>
+          <input
+            type="search"
+            aria-label="Buscar un sitio"
+            placeholder="Buscar un sitio"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
+          <span className="gap" />
+          <button type="button" className="quiet" onClick={() => setImporting(true)}>
+            Importar…
+          </button>
+          <button type="button" className="quiet" onClick={() => setExporting(true)}>
+            Exportar…
+          </button>
+          <button
+            type="button"
+            className="primary"
+            onClick={() => {
+              pick(NEW);
+              setEditing(true);
+            }}
+          >
+            <Icon name="add" />
+            Nuevo sitio
+          </button>
+        </header>
+        {(message || connecting) && (
+          <p className={`notice${message ? " error" : " bar"}`} role="status">
+            {connecting ? "Conectando…" : message}
+          </p>
+        )}
+        {wanted === "" && recent.length > 0 && (
+          <section>
+            <h2>Usados hace poco</h2>
+            <div className="site-cards">{recent.map(({ site, time }) => card(site, time))}</div>
+          </section>
+        )}
+        {grouped(shown).map(({ name, sites }) => (
+          <section key={name ?? ""}>
+            <h2>{name ?? "Sin carpeta"}</h2>
+            <div className="site-cards">{sites.map((s) => card(s))}</div>
+          </section>
+        ))}
+        {shown.length === 0 && <p className="hint">Ningún sitio coincide con la búsqueda.</p>}
+        {importDialogs}
+      </main>
+    );
+  }
+
   return (
     <main className="start">
       <aside className="site-list">
+        {idea(37) && (sites?.length ?? 0) > 0 && (
+          <button type="button" className="quiet" onClick={() => setEditing(false)}>
+            ← Volver a los sitios
+          </button>
+        )}
         <div className="site-list-head">
           <h1>Sitios</h1>
           <button type="button" onClick={() => pick(NEW)}>
@@ -535,18 +671,7 @@ export function StartPage({ visible, connecting, error, onSite, onConnect }: Pro
         </footer>
       </form>
 
-      {exporting && <ExportDialog onExported={setExported} onClose={() => setExporting(false)} />}
-      {importing && (
-        <ImportDialog
-          onImported={() => {
-            void api.listSites().then((all) => {
-              setSites(all);
-              if (isNew && !dirty && all[0]) pick(all[0]);
-            });
-          }}
-          onClose={() => setImporting(false)}
-        />
-      )}
+      {importDialogs}
     </main>
   );
 }

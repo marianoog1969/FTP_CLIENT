@@ -11,6 +11,8 @@ interface Props {
   /** Contenido de esa carpeta: cuando cambia, su rama se vuelve a leer. */
   entries: Entry[];
   onGo: (path: string) => void;
+  /** Carpeta del sitio, en la que empieza el árbol mientras no se salga de ella. */
+  base?: string;
 }
 
 interface Node {
@@ -44,7 +46,8 @@ function reveal(key: string) {
 }
 
 /** Árbol de carpetas, como el panel izquierdo del Explorador. */
-export function FolderTree({ side, tab, path, entries, onGo }: Props) {
+export function FolderTree({ side, tab, path, entries, onGo, base }: Props) {
+  const start = base && base !== "/" && isInside(side, path, base) ? base : null;
   const prefix = useId();
   const plain = useCallback((path: string) => plainPath(side, path), [side]);
   const keyOf = useCallback(
@@ -61,8 +64,10 @@ export function FolderTree({ side, tab, path, entries, onGo }: Props) {
 
   useEffect(() => {
     if (side === "local") void api.localPlaces().then(setRoots);
-    else setRoots(ROOT);
-  }, [side]);
+    else if (start) {
+      setRoots([{ name: start.split("/").pop()!, path: start, expandable: true, kind: "server" }]);
+    } else setRoots(ROOT);
+  }, [side, start]);
 
   const read = useCallback(async (folder: string) => {
     // Una carpeta sin permiso de lectura se queda sin rama, igual que en el Explorador.

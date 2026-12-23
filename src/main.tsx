@@ -3,6 +3,8 @@ import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import { applyLook } from "./prefs";
 import "./styles.css";
+import "./ideas";
+import "./ideas.css";
 
 applyLook();
 

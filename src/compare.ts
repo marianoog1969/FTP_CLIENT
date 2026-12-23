@@ -11,6 +11,9 @@ export const MARKS: Record<Mark, string> = {
   different: "distinto",
 };
 
+/** Lo mismo en un solo signo, para no quitarle sitio al nombre. */
+export const MARK_SIGNS: Record<Mark, string> = { only: "+", newer: "↑", older: "↓", different: "≠" };
+
 /** SFTP y FTP redondean las fechas a segundos. */
 const SAME_TIME = 2000;
 

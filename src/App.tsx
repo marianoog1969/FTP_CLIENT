@@ -2,16 +2,19 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { Activity, type Draft } from "./Activity";
-import { api, errorText, isOpen, type Edit, type Job, type Task } from "./api";
+import { api, errorText, isOpen, type Edit, type Job, type Site, type Task } from "./api";
 import { siteColor } from "./colors";
 import { ConfirmDialog, ProblemsDialog } from "./Dialogs";
 import { AboutDialog, ManualDialog, UpdateDialog } from "./Help";
 import { count } from "./format";
 import { Icon } from "./Icon";
+import { idea } from "./ideas";
 import { Menu } from "./Menu";
+import { Palette, type Command } from "./Palette";
 import { newSchedule, ScheduleDialog } from "./ScheduleDialog";
 import { SettingsDialog } from "./SettingsDialog";
 import { SETTINGS_CHANGED } from "./StartPage";
+import { Toasts } from "./Toasts";
 import { newVersion } from "./updates";
 import { REMOTE_CHANGED, Workspace, type TabInfo } from "./Workspace";
 
@@ -51,6 +54,11 @@ export function App() {
   const [announcing, setAnnouncing] = useState(false);
   const [help, setHelp] = useState<{ x: number; y: number } | null>(null);
   const closeHelp = useCallback(() => setHelp(null), []);
+
+  // Buscador de acciones. Cada pestaña dice qué se puede hacer en ella.
+  const [palette, setPalette] = useState<Command[] | null>(null);
+  const commands = useRef<Record<number, () => Command[]>>({});
+  const [starting, setStarting] = useState<Record<number, Site>>({});
 
   const nextTab = useRef(2);
   const latest = useRef({ tabs, info, jobs, edits, dialog });
@@ -144,6 +152,33 @@ export function App() {
     setDialog(null);
   }, []);
 
+  const openPalette = useCallback(async () => {
+    const here = commands.current[active]?.() ?? [];
+    const sites = (await api.listSites()).map(
+      (site): Command => ({
+        group: "Sitios",
+        icon: "server",
+        label: site.name,
+        detail: `${site.user}@${site.host}`,
+        run: () => {
+          // En una pestaña conectada se abre en otra.
+          const id = latest.current.info[active]?.server ? nextTab.current++ : active;
+          if (id !== active) setTabs((all) => [...all, id]);
+          setStarting((all) => ({ ...all, [id]: site }));
+          setActive(id);
+        },
+      }),
+    );
+    setPalette([
+      ...sites,
+      ...here,
+      { group: "Acciones", icon: "add", label: "Pestaña nueva", keys: "Ctrl+T", run: addTab },
+      { group: "Acciones", icon: "clock", label: "Sincronizaciones programadas", run: () => setDialog({ type: "schedule", draft: null }) },
+      { group: "Acciones", icon: "settings", label: "Ajustes", run: () => setDialog({ type: "settings" }) },
+      { group: "Acciones", icon: "help", label: "Manual", keys: "F1", run: () => setDialog({ type: "manual" }) },
+    ]);
+  }, [active, addTab]);
+
   const askCloseTab = useCallback(
     (id: number) => {
       const jobs = latest.current.jobs.filter(
@@ -165,6 +200,7 @@ export function App() {
       if (!e.ctrlKey || e.altKey || document.querySelector("dialog[open]")) return;
       const { tabs } = latest.current;
       if (e.key === "t") addTab();
+      else if (e.key === "k" && idea(39)) void openPalette();
       else if (e.key === "w") askCloseTab(active);
       else if (e.key === "Tab") {
         const at = tabs.indexOf(active);
@@ -174,7 +210,7 @@ export function App() {
     };
     window.addEventListener("keydown", keys);
     return () => window.removeEventListener("keydown", keys);
-  }, [active, addTab, askCloseTab]);
+  }, [active, addTab, askCloseTab, openPalette]);
 
   const schedule = useCallback(
     (draft: Partial<Task>) => setDialog({ type: "schedule", draft: newSchedule(draft) }),
@@ -264,6 +300,13 @@ export function App() {
           <Icon name="add" />
         </button>
         <span className="gap" />
+        {idea(39) && (
+          <button type="button" className="palette-button" onClick={() => void openPalette()}>
+            <Icon name="search" />
+            Buscar o hacer…
+            <kbd>Ctrl+K</kbd>
+          </button>
+        )}
         {update && (
           <button type="button" className="new-version" onClick={() => setAnnouncing(true)}>
             <Icon name="downloads" />
@@ -345,8 +388,11 @@ export function App() {
             onLog={addLog}
             onDraft={updateDraft}
             onSchedule={schedule}
+            start={starting[id]}
+            commands={commands.current}
           />
         ))}
+        {idea(44) && <Toasts jobs={jobs} onRetry={(job) => void resume([job])} />}
       </div>
 
       <Activity
@@ -364,6 +410,8 @@ export function App() {
         onUploadEdit={(edit) => void uploadEdit(edit)}
         onCloseEdit={closeEdit}
       />
+
+      {palette && <Palette commands={palette} onClose={() => setPalette(null)} />}
 
       {dialog?.type === "overwriteEdit" && (
         <ConfirmDialog
