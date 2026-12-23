@@ -3,17 +3,25 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
 };
 
 use cliente_ftp_lib::{
-    engine::{ConnectParams, Context, EntryKind, Protocol},
+    edit::{Edits, Uploaded},
+    engine::{ConnectParams, Context, Entry, EntryKind, Protocol},
     error::{AppError, TrustSubject},
+    marks::Marks,
+    ops::{self, Scope},
     session::Session,
-    transfer::{plan, run, Direction, OnConflict, Outcome, Request, Snapshot},
+    sync::{self, Action, Comparison, Mode, Reason},
+    transfer::{plan, run, Direction, End, OnConflict, Outcome, Plan, Request, Signal, Snapshot},
     trust::TrustStore,
 };
-use tokio_util::sync::CancellationToken;
+use tokio::sync::watch;
 
 const PASSWORD: &str = "clave-ñ-1";
 
@@ -44,6 +52,11 @@ impl Setup {
         Context::new(params, trust, Arc::new(|line| println!("  · {line}")))
     }
 
+    /// Se abre cada vez desde el disco, como tras reiniciar la aplicación.
+    fn marks(&self) -> Marks {
+        Marks::open(self.temp.path().join("a-medias.json"))
+    }
+
     /// Conecta aceptando la identidad del servidor la primera vez, como haría el usuario.
     async fn open(&self, params: ConnectParams) -> Session {
         let ctx = self.context(params.clone());
@@ -59,7 +72,16 @@ impl Setup {
     }
 }
 
+async fn execute(session: &Session, marks: &Marks, plan: &mut Plan) -> (Outcome, Snapshot) {
+    let last = Mutex::new(Snapshot::default());
+    let report = |s| *last.lock().unwrap() = s;
+    let signal = watch::Sender::new(Signal::Run);
+    let outcome = run(session, marks, plan, signal.subscribe(), &report).await;
+    (outcome, last.into_inner().unwrap())
+}
+
 async fn transfer(
+    marks: &Marks,
     session: &Session,
     direction: Direction,
     from: &str,
@@ -73,12 +95,11 @@ async fn transfer(
         names: names.iter().map(|n| n.to_string()).collect(),
         target_dir: to.into(),
     };
-    let plan = plan(session, &request).await.unwrap();
+    let mut plan = plan(session, marks, &request).await.unwrap();
     let conflicts = plan.summary().conflicts.len();
-    let last = Mutex::new(Snapshot::default());
-    let report = |s| *last.lock().unwrap() = s;
-    let outcome = run(session, direction, plan, on_conflict, &CancellationToken::new(), &report).await;
-    (conflicts, outcome, last.into_inner().unwrap())
+    plan.resolve(on_conflict);
+    let (outcome, last) = execute(session, marks, &mut plan).await;
+    (conflicts, outcome, last)
 }
 
 fn sample(dir: &Path) -> Vec<u8> {
@@ -98,10 +119,12 @@ async fn round_trip(protocol: Protocol, port: u16) {
     let session = setup.open(setup.params(protocol, port)).await;
     let local = setup.temp.path().join("local");
     let big = sample(&local);
+    set_age(&local.join("Año nuevo").join("grande.bin"), 100_000);
     let remote_dir = format!("/home/ftpprueba/{protocol:?}-{port}-{}", std::process::id());
     session.mkdir(&remote_dir).await.unwrap();
 
-    let up = |mode| transfer(&session, Direction::Upload, local.to_str().unwrap(), &["Año nuevo"], &remote_dir, mode);
+    let marks = setup.marks();
+    let up = |mode| transfer(&marks, &session, Direction::Upload, local.to_str().unwrap(), &["Año nuevo"], &remote_dir, mode);
     let (conflicts, outcome, last) = up(OnConflict::Skip).await;
     assert_eq!((conflicts, outcome.copied), (0, 3), "{outcome:?}");
     assert!(outcome.problems.is_empty(), "{outcome:?}");
@@ -113,6 +136,7 @@ async fn round_trip(protocol: Protocol, port: u16) {
     assert_eq!(find("grande.bin").size, big.len() as u64);
     assert!(find("grande.bin").modified.is_some());
     assert_eq!(find("vacía").kind, EntryKind::Dir);
+    assert!(find("vacía").permissions.is_some());
 
     let (conflicts, outcome, _) = up(OnConflict::Skip).await;
     assert_eq!((conflicts, outcome.copied, outcome.skipped), (3, 0, 3));
@@ -121,7 +145,7 @@ async fn round_trip(protocol: Protocol, port: u16) {
 
     let back = setup.temp.path().join("vuelta");
     std::fs::create_dir(&back).unwrap();
-    let down = |mode| transfer(&session, Direction::Download, &remote_dir, &["Año nuevo"], back.to_str().unwrap(), mode);
+    let down = |mode| transfer(&marks, &session, Direction::Download, &remote_dir, &["Año nuevo"], back.to_str().unwrap(), mode);
     let (_, outcome, _) = down(OnConflict::Skip).await;
     assert_eq!(outcome.copied, 3, "{outcome:?}");
     let base = back.join("Año nuevo");
@@ -130,6 +154,11 @@ async fn round_trip(protocol: Protocol, port: u16) {
     assert_eq!(std::fs::read(base.join("sub carpeta").join("cero.txt")).unwrap(), b"");
     assert!(base.join("vacía").is_dir());
     assert!(!base.join("grande.bin.parcial").exists());
+    // La fecha viaja en los dos sentidos.
+    let modified = |path: PathBuf| std::fs::metadata(path).unwrap().modified().unwrap();
+    let (sent, received) =
+        (modified(local.join("Año nuevo").join("grande.bin")), modified(base.join("grande.bin")));
+    assert!(sent.duration_since(received).unwrap() < Duration::from_secs(1));
     std::fs::write(base.join("grande.bin"), b"viejo").unwrap();
     assert_eq!(down(OnConflict::Overwrite).await.1.copied, 3);
     assert!(std::fs::read(base.join("grande.bin")).unwrap() == big);
@@ -139,6 +168,11 @@ async fn round_trip(protocol: Protocol, port: u16) {
 #[tokio::test]
 async fn ftp() {
     round_trip(Protocol::Ftp, 2121).await
+}
+
+#[tokio::test]
+async fn ftp_with_mlsd() {
+    round_trip(Protocol::Ftp, 2124).await
 }
 
 #[tokio::test]
@@ -204,33 +238,385 @@ async fn rejects_changed_identity_and_wrong_password() {
     }
 }
 
+const ALL: [(Protocol, u16); 4] =
+    [(Protocol::Ftp, 2121), (Protocol::Ftp, 2124), (Protocol::Ftps, 2123), (Protocol::Sftp, 2222)];
+
+fn set_age(path: &Path, seconds: u64) {
+    let time = std::time::SystemTime::now() - Duration::from_secs(seconds);
+    std::fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+}
+
+/// Carpeta nueva en el servidor, para que las pruebas no se estorben.
+async fn fresh_dir(session: &Session, name: &str) -> String {
+    let params = &session.ctx.params;
+    let dir = format!("/home/ftpprueba/{name}-{:?}-{}-{}", params.protocol, params.port, std::process::id());
+    session.mkdir(&dir).await.unwrap();
+    dir
+}
+
+/// Contenido que no se repite, para detectar un trozo cambiado de sitio.
+fn noise(size: usize) -> Vec<u8> {
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut bytes = Vec::with_capacity(size + 8);
+    while bytes.len() < size {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        bytes.extend_from_slice(&state.to_le_bytes());
+    }
+    bytes.truncate(size);
+    bytes
+}
+
+fn request(direction: Direction, source_dir: &str, name: &str, target_dir: &str) -> Request {
+    Request {
+        direction,
+        source_dir: source_dir.into(),
+        names: vec![name.into()],
+        target_dir: target_dir.into(),
+    }
+}
+
+/// Ejecuta hasta que se hayan movido `bytes` y entonces manda `signal`.
+async fn interrupt(session: &Session, marks: &Marks, plan: &mut Plan, bytes: u64, signal: Signal) -> Outcome {
+    let sender = watch::Sender::new(Signal::Run);
+    let report = |s: Snapshot| {
+        if s.bytes_done > bytes {
+            sender.send_replace(signal);
+        }
+    };
+    run(session, marks, plan, sender.subscribe(), &report).await
+}
+
 /// Cancelar a mitad no deja restos y la sesión sigue sirviendo.
 #[tokio::test]
 async fn cancel_cleans_up() {
     let Some(setup) = setup() else { return };
-    for (protocol, port) in [(Protocol::Ftps, 2123), (Protocol::Sftp, 2222)] {
+    for (protocol, port) in ALL {
         let session = setup.open(setup.params(protocol, port)).await;
-        let name = format!("cancelar-{protocol:?}-{}.bin", std::process::id());
+        let remote = fresh_dir(&session, "cancelar").await;
+        let marks = setup.marks();
         let local = setup.temp.path().join("origen");
         std::fs::create_dir_all(&local).unwrap();
-        std::fs::File::create(local.join(&name)).unwrap().set_len(400 << 20).unwrap();
-        let request = Request {
-            direction: Direction::Upload,
-            source_dir: local.to_str().unwrap().into(),
-            names: vec![name.clone()],
-            target_dir: "/home/ftpprueba".into(),
+        std::fs::File::create(local.join("a.bin")).unwrap().set_len(400 << 20).unwrap();
+        let request = request(Direction::Upload, local.to_str().unwrap(), "a.bin", &remote);
+        let mut planned = plan(&session, &marks, &request).await.unwrap();
+        let outcome = interrupt(&session, &marks, &mut planned, 5 << 20, Signal::Cancel).await;
+        assert_eq!((outcome.end, outcome.copied), (End::Cancelled, 0));
+        let (_, entries) = session.list(&remote).await.unwrap();
+        assert!(entries.is_empty(), "queda un archivo a medias");
+        session.close().await;
+    }
+}
+
+/// Se pausa a mitad y se continúa con un plan nuevo, como tras cerrar y abrir la aplicación.
+#[tokio::test]
+async fn resumes_where_it_stopped() {
+    let Some(setup) = setup() else { return };
+    let content = noise(80 << 20);
+    let local = setup.temp.path().join("origen");
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(local.join("a.bin"), &content).unwrap();
+    for (protocol, port) in ALL {
+        let session = setup.open(setup.params(protocol, port)).await;
+        let remote = fresh_dir(&session, "reanudar").await;
+        let back = setup.temp.path().join(format!("vuelta-{port}"));
+        std::fs::create_dir(&back).unwrap();
+        for request in [
+            request(Direction::Upload, local.to_str().unwrap(), "a.bin", &remote),
+            request(Direction::Download, &remote, "a.bin", back.to_str().unwrap()),
+        ] {
+            let direction = request.direction;
+            let mut first = plan(&session, &setup.marks(), &request).await.unwrap();
+            let outcome = interrupt(&session, &setup.marks(), &mut first, 30 << 20, Signal::Pause).await;
+            assert_eq!((outcome.end, outcome.copied), (End::Paused, 0));
+
+            let marks = setup.marks();
+            let mut second = plan(&session, &marks, &request).await.unwrap();
+            assert!(second.summary().conflicts.is_empty(), "lo que quedó a medias es nuestro");
+            let start = AtomicU64::new(0);
+            let report = |s: Snapshot| {
+                let _ = start.compare_exchange(0, s.bytes_done, Ordering::Relaxed, Ordering::Relaxed);
+            };
+            let signal = watch::Sender::new(Signal::Run);
+            let outcome = run(&session, &marks, &mut second, signal.subscribe(), &report).await;
+            assert_eq!((outcome.end, outcome.copied), (End::Done, 1), "{:?}", outcome.problems);
+            let start = start.into_inner();
+            assert!(start > 15 << 20, "{protocol:?} {direction:?} empezó en {start}");
+        }
+        let saved = Path::new(&remote).join("a.bin");
+        assert!(std::fs::read(saved).unwrap() == content, "{protocol:?} {port}: subida dañada");
+        assert!(std::fs::read(back.join("a.bin")).unwrap() == content, "{protocol:?} {port}: bajada dañada");
+        session.close().await;
+    }
+}
+
+/// Si lo que hay en el servidor ya no es nuestro principio, se sube entero.
+#[tokio::test]
+async fn does_not_resume_over_something_else() {
+    let Some(setup) = setup() else { return };
+    let content = noise(80 << 20);
+    let local = setup.temp.path().join("origen");
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(local.join("a.bin"), &content).unwrap();
+    for (protocol, port) in ALL {
+        let session = setup.open(setup.params(protocol, port)).await;
+        let remote = fresh_dir(&session, "ajeno").await;
+        let marks = setup.marks();
+        let request = request(Direction::Upload, local.to_str().unwrap(), "a.bin", &remote);
+        let mut planned = plan(&session, &marks, &request).await.unwrap();
+        let outcome = interrupt(&session, &marks, &mut planned, 10 << 20, Signal::Pause).await;
+        assert_eq!(outcome.end, End::Paused);
+        std::fs::write(Path::new(&remote).join("a.bin"), vec![7u8; 12 << 20]).unwrap();
+        let (outcome, _) = execute(&session, &marks, &mut planned).await;
+        assert_eq!(outcome.copied, 1, "{outcome:?}");
+        assert!(std::fs::read(Path::new(&remote).join("a.bin")).unwrap() == content);
+        session.close().await;
+    }
+}
+
+/// Un corte de red a mitad se recupera solo, sin repetir lo que ya había llegado.
+#[tokio::test]
+async fn reconnects_after_a_network_cut() {
+    let Some(setup) = setup() else { return };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let passed = Arc::new(AtomicU64::new(0));
+    let counter = passed.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let counter = counter.clone();
+            tokio::spawn(async move {
+                let mut server = tokio::net::TcpStream::connect("127.0.0.1:2222").await.unwrap();
+                let (mut from, mut to) = client.split();
+                let (mut back, mut forth) = server.split();
+                let sending = async {
+                    let mut buffer = vec![0; 64 << 10];
+                    loop {
+                        let n = tokio::io::AsyncReadExt::read(&mut from, &mut buffer).await.unwrap_or(0);
+                        let before = counter.fetch_add(n as u64, Ordering::Relaxed);
+                        // Corta la conexión una sola vez, al llegar a 30 MB.
+                        let limit = 30 << 20;
+                        if n == 0 || (before < limit && before + n as u64 >= limit) {
+                            break;
+                        }
+                        if tokio::io::AsyncWriteExt::write_all(&mut forth, &buffer[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                };
+                tokio::select! {
+                    _ = sending => {}
+                    _ = tokio::io::copy(&mut back, &mut to) => {}
+                }
+            });
+        }
+    });
+
+    let session = setup.open(setup.params(Protocol::Sftp, port)).await;
+    let remote = fresh_dir(&session, "corte").await;
+    let content = noise(60 << 20);
+    let local = setup.temp.path().join("origen");
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(local.join("a.bin"), &content).unwrap();
+    let marks = setup.marks();
+    let (_, outcome, last) = transfer(
+        &marks,
+        &session,
+        Direction::Upload,
+        local.to_str().unwrap(),
+        &["a.bin"],
+        &remote,
+        OnConflict::Skip,
+    )
+    .await;
+    assert_eq!((outcome.end, outcome.copied), (End::Done, 1), "{:?}", outcome.problems);
+    assert_eq!(last.bytes_done, last.bytes_total);
+    assert!(std::fs::read(Path::new(&remote).join("a.bin")).unwrap() == content);
+    let total = passed.load(Ordering::Relaxed);
+    assert!(total < 75 << 20, "se ha vuelto a enviar demasiado: {total}");
+}
+
+async fn names(session: &Session, dir: &str) -> Vec<Entry> {
+    let mut entries = session.list(dir).await.unwrap().1;
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    entries
+}
+
+/// Prepara en el servidor, por la puerta de atrás, archivos del usuario de pruebas.
+fn on_server(script: &str) {
+    let status = std::process::Command::new("su")
+        .args(["ftpprueba", "-c", &format!("umask 022; {script}")])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[tokio::test]
+async fn renames_deletes_and_changes_permissions() {
+    let Some(setup) = setup() else { return };
+    for (protocol, port) in ALL {
+        let session = setup.open(setup.params(protocol, port)).await;
+        let dir = fresh_dir(&session, "operaciones").await;
+        on_server(&format!(
+            "cd '{dir}' && mkdir -p fuera árbol/dentro && echo x > fuera/intacto && echo x > árbol/a.txt \
+             && echo x > árbol/dentro/.oculto && ln -s '{dir}/fuera' árbol/enlace && ln -s '{dir}/fuera' suelto \
+             && echo x > uno && echo x > dos"
+        ));
+        let mut lease = session.browse().await.unwrap();
+        let client = lease.client();
+
+        ops::rename(client, &format!("{dir}/uno"), &format!("{dir}/ñu 1")).await.unwrap();
+        assert!(ops::rename(client, &format!("{dir}/dos"), &format!("{dir}/ñu 1")).await.is_err());
+
+        let one = |name: &str| vec![name.to_string()];
+        ops::chmod(client, &dir, &one("dos"), 0o600, Scope::Selected).await.unwrap();
+        let report = ops::chmod(client, &dir, &one("árbol"), 0o640, Scope::Files).await.unwrap();
+        assert!(report.problems.is_empty(), "{report:?}");
+        assert_eq!(report.done, 2);
+        let report = ops::chmod(client, &dir, &one("árbol"), 0o750, Scope::Dirs).await.unwrap();
+        assert_eq!((report.done, report.problems.len()), (2, 0));
+        lease.finish(Ok(())).unwrap();
+        let permissions = |entries: &[Entry], name: &str| {
+            entries.iter().find(|e| e.name == name).unwrap().permissions.clone().unwrap()
         };
-        let planned = plan(&session, &request).await.unwrap();
-        let token = CancellationToken::new();
-        let stop = |s: Snapshot| {
-            if s.bytes_done > 5 << 20 {
-                token.cancel()
+        let top = names(&session, &dir).await;
+        assert_eq!(permissions(&top, "dos"), "rw-------");
+        assert_eq!(permissions(&top, "árbol"), "rwxr-x---");
+        assert_eq!(permissions(&names(&session, &format!("{dir}/árbol")).await, "a.txt"), "rw-r-----");
+        // El destino de un enlace no se toca.
+        assert_eq!(permissions(&names(&session, &format!("{dir}/fuera")).await, "intacto"), "rw-r--r--");
+
+        let mut lease = session.browse().await.unwrap();
+        let chosen = vec!["árbol".to_string(), "suelto".into(), "dos".into()];
+        let report = ops::delete(lease.client(), &dir, &chosen).await.unwrap();
+        lease.finish(Ok(())).unwrap();
+        assert!(report.problems.is_empty(), "{protocol:?} {port} {report:?}");
+        let left: Vec<String> = names(&session, &dir).await.into_iter().map(|e| e.name).collect();
+        assert_eq!(left, ["fuera", "ñu 1"], "{protocol:?} {port}");
+        assert!(Path::new(&dir).join("fuera/intacto").exists(), "se ha borrado a través de un enlace");
+        session.close().await;
+    }
+}
+
+fn describe(found: &Comparison) -> Vec<(&str, Action, Reason)> {
+    found.items.iter().map(|i| (i.path.as_str(), i.action, i.reason)).collect()
+}
+
+#[tokio::test]
+async fn synchronizes_folders() {
+    let Some(setup) = setup() else { return };
+    for (protocol, port) in ALL {
+        let session = setup.open(setup.params(protocol, port)).await;
+        let remote = fresh_dir(&session, "sincronizar").await;
+        let marks = setup.marks();
+        let local = setup.temp.path().join(format!("sitio-{port}"));
+        std::fs::create_dir_all(local.join("css/vacía")).unwrap();
+        for (name, text, age) in [("index.html", "hola", 900_000), ("css/a.css", "a{}", 900_000), ("b.txt", "b", 50)] {
+            std::fs::write(local.join(name), text).unwrap();
+            set_age(&local.join(name), age);
+        }
+        let compare = async |mode| {
+            let request = sync::Request { mode, local_dir: local.clone(), remote_dir: remote.clone() };
+            sync::compare(&session, &marks, &request).await.unwrap()
+        };
+        let apply = async |found: &Comparison| {
+            let all: Vec<usize> = (0..found.items.len()).collect();
+            for mut plan in sync::plans(found, &all).unwrap() {
+                let (outcome, _) = execute(&session, &marks, &mut plan).await;
+                assert_eq!(outcome.end, End::Done);
+                assert!(outcome.problems.is_empty(), "{:?}", outcome.problems);
             }
         };
-        let outcome = run(&session, Direction::Upload, planned, OnConflict::Skip, &token, &stop).await;
-        assert!(outcome.cancelled && outcome.copied == 0, "{outcome:?}");
-        let (_, entries) = session.list("/home/ftpprueba").await.unwrap();
-        assert!(entries.iter().all(|e| e.name != name), "queda un archivo a medias");
+
+        let found = compare(Mode::Upload).await;
+        assert_eq!(
+            describe(&found),
+            [
+                ("b.txt", Action::Upload, Reason::Missing),
+                ("css/a.css", Action::Upload, Reason::Missing),
+                ("css/vacía", Action::Upload, Reason::Missing),
+                ("index.html", Action::Upload, Reason::Missing),
+            ]
+        );
+        apply(&found).await;
+        for mode in [Mode::Upload, Mode::Download, Mode::Both] {
+            let found = compare(mode).await;
+            assert_eq!((describe(&found), found.same), (vec![], 3), "{protocol:?} {port} {mode:?}");
+        }
+
+        // Cambia el contenido sin cambiar el tamaño: solo lo delata la fecha.
+        std::fs::write(local.join("index.html"), "HOLA").unwrap();
+        on_server(&format!(
+            "cd '{remote}' && echo nuevo > b.txt && touch -d '+1 hour' b.txt && mkdir -p viejo/sub && echo x > viejo/sub/x"
+        ));
+        let found = compare(Mode::Both).await;
+        assert_eq!(
+            describe(&found),
+            [
+                ("b.txt", Action::Download, Reason::Newer),
+                ("index.html", Action::Upload, Reason::Newer),
+                ("viejo/sub/x", Action::Download, Reason::Missing),
+            ],
+            "{protocol:?} {port}"
+        );
+        let found = compare(Mode::Upload).await;
+        assert_eq!(
+            describe(&found),
+            [
+                ("b.txt", Action::Upload, Reason::TargetNewer),
+                ("index.html", Action::Upload, Reason::Newer),
+                ("viejo", Action::DeleteRemote, Reason::Extra),
+            ],
+            "{protocol:?} {port}"
+        );
+        apply(&found).await;
+        assert_eq!(std::fs::read(Path::new(&remote).join("index.html")).unwrap(), b"HOLA");
+        assert!(!Path::new(&remote).join("viejo").exists());
+
+        // Y al revés: lo que sobra aquí se borra aquí.
+        on_server(&format!("cd '{remote}' && rm b.txt"));
+        let found = compare(Mode::Download).await;
+        assert_eq!(describe(&found), [("b.txt", Action::DeleteLocal, Reason::Extra)]);
+        apply(&found).await;
+        assert!(!local.join("b.txt").exists());
+        session.close().await;
+    }
+}
+
+#[tokio::test]
+async fn edits_remote_files() {
+    let Some(setup) = setup() else { return };
+    for (protocol, port) in ALL {
+        let session = Arc::new(setup.open(setup.params(protocol, port)).await);
+        let dir = fresh_dir(&session, "editar").await;
+        on_server(&format!("echo uno > '{dir}/a.js'"));
+        let remote = Path::new(&dir).join("a.js");
+        let marks = setup.marks();
+        let edits = Edits::new(setup.temp.path().join(format!("ediciones-{port}")), Arc::new(|_| {}));
+        let copy = edits.open(1, session.clone(), &dir, "a.js").await.unwrap();
+        assert_eq!(edits.open(1, session.clone(), &dir, "a.js").await.unwrap(), copy);
+        let id = edits.list()[0].id;
+
+        std::fs::write(&copy, "dos y más").unwrap();
+        tokio::select! {
+            _ = edits.watch() => {}
+            _ = tokio::time::sleep(Duration::from_millis(2500)) => {}
+        }
+        assert!(edits.list()[0].changed);
+        assert_eq!(edits.upload(id, &marks, false).await.unwrap(), Uploaded::Done);
+        assert!(!edits.list()[0].changed);
+        assert_eq!(std::fs::read_to_string(&remote).unwrap(), "dos y más");
+
+        on_server(&format!("echo de otra persona > '{dir}/a.js'"));
+        std::fs::write(&copy, "tres").unwrap();
+        assert_eq!(edits.upload(id, &marks, false).await.unwrap(), Uploaded::Conflict);
+        assert_eq!(std::fs::read_to_string(&remote).unwrap(), "de otra persona\n");
+        assert_eq!(edits.upload(id, &marks, true).await.unwrap(), Uploaded::Done);
+        assert_eq!(std::fs::read_to_string(&remote).unwrap(), "tres");
+        edits.close(id);
+        assert!(!copy.exists());
         session.close().await;
     }
 }

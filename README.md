@@ -1,6 +1,15 @@
 # Cliente FTP
 
 Cliente de escritorio para Windows con FTP, FTPS (explícito e implícito) y SFTP. Rust, Tauri 2 y React.
+
+- Varias conexiones a la vez, cada una en su pestaña.
+- Sitios guardados, con las contraseñas en el Administrador de credenciales de Windows.
+- Cola de transferencias con pausa, reintentos automáticos y reanudación.
+- Renombrar, borrar y cambiar permisos, también de carpetas enteras.
+- Sincronizar carpetas, con vista previa de cada cambio.
+- Editar archivos del servidor con el Bloc de notas o el editor que se elija.
+- Árbol de carpetas de este equipo, como en el Explorador.
+
 Se distribuye como un único `.exe`, sin instalador. Necesita WebView2, que Windows 11 trae de serie.
 
 ## Compilar en Windows
@@ -27,7 +36,22 @@ Requiere `mingw-w64` y el destino `x86_64-pc-windows-gnu` de Rust.
     pruebas/servidores.sh /tmp/srv
     cd src-tauri && FTP_PRUEBAS=/tmp/srv cargo test --test servidores
 
+## Cómo se comporta
+
+- **Reanudar.** Las bajadas se escriben en `nombre.parcial` hasta que están completas. Si una
+  transferencia se corta o se cierra el programa, al repetirla los archivos de más de 1 MB (4 MB en
+  las subidas) siguen donde estaban, siempre que el original no haya cambiado. Antes de continuar una
+  subida se comprueba que el final de lo que hay en el servidor coincide.
+- **Fechas.** Las copias conservan la fecha del original si el servidor lo permite. La sincronización
+  compara tamaño y fecha.
+- **Borrar.** Lo local va a la papelera. Lo del servidor se borra para siempre. Los enlaces se quitan
+  sin tocar aquello a lo que apuntan.
+- **Editar.** Los documentos e imágenes se abren con su programa habitual. Todo lo demás va siempre al
+  editor de texto, porque abrir un `.js` o un `.bat` con su programa lo ejecutaría.
+
 ## Datos
 
-En `%LOCALAPPDATA%\es.clienteftp.app`: huellas de los servidores aceptados, último servidor y usuario,
-y los datos de WebView2. Las contraseñas no se guardan.
+En `%LOCALAPPDATA%\es.clienteftp.app`: huellas de los servidores aceptados, sitios (sin contraseñas),
+archivos a medias, preferencias y los datos de WebView2. Las contraseñas de los sitios están en el
+Administrador de credenciales, con el nombre `ClienteFTP/…`. Las copias de los archivos que se editan
+van a `%TEMP%\ClienteFTP`.

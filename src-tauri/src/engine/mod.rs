@@ -15,7 +15,7 @@ use std::{
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
 };
 
@@ -75,6 +75,13 @@ pub struct Entry {
     pub hidden: bool,
 }
 
+/// Tamaño y fecha de un archivo del servidor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stat {
+    pub size: u64,
+    pub modified: Option<i64>,
+}
+
 /// Recibe los bytes a medida que se transfieren.
 pub type Progress<'a> = &'a (dyn Fn(u64) + Send + Sync);
 
@@ -85,9 +92,27 @@ pub trait RemoteClient: Send {
     async fn list(&mut self, path: &str) -> Result<(String, Vec<Entry>)>;
     async fn mkdir(&mut self, path: &str) -> Result<()>;
     async fn remove_file(&mut self, path: &str) -> Result<()>;
-    /// Descarga en `local`, que se crea o se vacía.
-    async fn download(&mut self, remote: &str, local: &Path, progress: Progress<'_>) -> Result<u64>;
-    async fn upload(&mut self, local: &Path, remote: &str, progress: Progress<'_>) -> Result<u64>;
+    /// Borra una carpeta vacía.
+    async fn remove_dir(&mut self, path: &str) -> Result<()>;
+    async fn rename(&mut self, from: &str, to: &str) -> Result<()>;
+    /// Cambia los nueve permisos básicos (`mode` va de 0 a 0o777).
+    async fn chmod(&mut self, path: &str, mode: u32) -> Result<()>;
+    /// `None` si no existe o si el servidor no sabe decirlo.
+    async fn stat(&mut self, path: &str) -> Result<Option<Stat>>;
+    async fn set_modified(&mut self, path: &str, modified: i64) -> Result<()>;
+    /// Las fechas de los listados son exactas. Si no, hay que pedirlas con `stat`.
+    fn exact_times(&self) -> bool;
+    /// Un enlace puede aparecer en los listados como si fuera una carpeta.
+    fn hides_links(&self) -> bool;
+    /// Lee desde `offset` hasta el final del archivo.
+    async fn read_tail(&mut self, path: &str, offset: u64) -> Result<Vec<u8>>;
+    /// Descarga en `local` a partir de `offset`, conservando lo que ya tenga hasta ahí.
+    /// Devuelve el tamaño final.
+    async fn download(&mut self, remote: &str, local: &Path, offset: u64, progress: Progress<'_>)
+        -> Result<u64>;
+    /// Sube a partir de `offset`, conservando lo que el servidor ya tenga hasta ahí.
+    async fn upload(&mut self, local: &Path, remote: &str, offset: u64, progress: Progress<'_>)
+        -> Result<u64>;
     async fn quit(&mut self);
 }
 
@@ -122,6 +147,11 @@ impl Context {
     pub fn trust_key(&self) -> String {
         let scheme = if self.params.protocol == Protocol::Sftp { "ssh" } else { "tls" };
         format!("{scheme}://{}:{}", self.params.host.to_lowercase(), self.params.port)
+    }
+
+    /// Identifica la cuenta: el mismo servidor puede mostrar otros archivos a otro usuario.
+    pub fn server_key(&self) -> String {
+        format!("{} {}", self.trust_key(), self.params.user)
     }
 }
 
@@ -199,6 +229,10 @@ where
 fn network_error(error: std::io::Error) -> AppError {
     match error.kind() {
         std::io::ErrorKind::TimedOut => AppError::lost("El servidor ha dejado de responder."),
+        // russh-sftp avisa de un corte con un error suyo, que no es una respuesta del servidor.
+        std::io::ErrorKind::Other if sftp::is_cut(&error) => {
+            AppError::lost("Se ha perdido la conexión.")
+        }
         // Así llegan los rechazos de SFTP a mitad de archivo, como un disco lleno.
         std::io::ErrorKind::Other => {
             AppError::other(format!("El servidor ha interrumpido la transferencia: {error}"))
@@ -228,11 +262,67 @@ fn millis(time: std::time::SystemTime) -> Option<i64> {
         .filter(|ms| *ms > 0)
 }
 
+/// Abre el destino de una descarga dejando solo sus primeros `offset` bytes.
+async fn open_partial(local: &Path, offset: u64) -> Result<tokio::fs::File> {
+    let open = async {
+        let mut options = tokio::fs::OpenOptions::new();
+        let mut file = options.write(true).create(true).truncate(offset == 0).open(local).await?;
+        if offset > 0 {
+            file.set_len(offset).await?;
+            file.seek(std::io::SeekFrom::Start(offset)).await?;
+        }
+        Ok(file)
+    };
+    open.await.map_err(|e| local_error(local, e))
+}
+
+async fn open_source(local: &Path, offset: u64) -> Result<tokio::fs::File> {
+    let open = async {
+        let mut file = tokio::fs::File::open(local).await?;
+        if offset > 0 {
+            file.seek(std::io::SeekFrom::Start(offset)).await?;
+        }
+        Ok(file)
+    };
+    open.await.map_err(|e| local_error(local, e))
+}
+
+/// Carpeta que contiene `path`.
+pub fn parent(path: &str) -> &str {
+    match path.trim_end_matches('/').rfind('/') {
+        None | Some(0) => "/",
+        Some(end) => &path[..end],
+    }
+}
+
 /// Une una carpeta remota y un nombre.
 pub fn join(dir: &str, name: &str) -> String {
     if dir.ends_with('/') {
         format!("{dir}{name}")
     } else {
         format!("{dir}/{name}")
+    }
+}
+
+fn permission_text(mode: u32) -> String {
+    (0..9)
+        .rev()
+        .zip("rwx".chars().cycle())
+        .map(|(bit, letter)| if mode & (1 << bit) != 0 { letter } else { '-' })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn formats_permissions() {
+        assert_eq!(super::permission_text(0o100754), "rwxr-xr--");
+    }
+
+    #[test]
+    fn finds_the_parent() {
+        for (path, expected) in [("/a/b", "/a"), ("/a", "/"), ("/", "/"), ("/a/b/", "/a")] {
+            assert_eq!(super::parent(path), expected);
+        }
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "cliente-ftp"
-version = "0.1.0"
+version = "0.2.0"
 description = "Cliente FTP, FTPS y SFTP para Windows"
 edition = "2021"
 rust-version = "1.94"
@@ -31,9 +31,12 @@ tokio-util = "0.7"
 tauri-plugin-dialog = "2.9"
 encoding_rs = "0.8"
 sha2 = "0.10"
+jiff = { version = "1", default-features = false, features = ["std"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security_Credentials", "Win32_System_LibraryLoader", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+] }
 
 [dev-dependencies]
 tempfile = "3"

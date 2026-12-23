@@ -3,7 +3,7 @@ import { useState, type FormEvent } from "react";
 import type { ConnectParams, Protocol } from "./api";
 import { Icon } from "./Icon";
 
-const PROTOCOLS: Record<Protocol, { label: string; port: number }> = {
+export const PROTOCOLS: Record<Protocol, { label: string; port: number }> = {
   sftp: { label: "SFTP", port: 22 },
   ftps: { label: "FTPS", port: 21 },
   ftpsImplicit: { label: "FTPS implícito", port: 990 },
@@ -30,15 +30,27 @@ function remembered(): Remembered {
   }
 }
 
+export interface Server {
+  protocol: Protocol;
+  host: string;
+  user: string;
+  /** Nombre del sitio guardado, si se ha conectado desde uno. */
+  site: string | null;
+}
+
 interface Props {
-  server: ConnectParams | null;
+  server: Server | null;
   connecting: boolean;
   error: string | null;
   onConnect: (params: ConnectParams) => void;
   onDisconnect: () => void;
+  onSites: () => void;
+  onSaveSite: (params: ConnectParams) => void;
+  onSync: () => void;
 }
 
-export function ConnectBar({ server, connecting, error, onConnect, onDisconnect }: Props) {
+export function ConnectBar(props: Props) {
+  const { server, connecting, error } = props;
   const [form, setForm] = useState(remembered);
   const [password, setPassword] = useState("");
   const set = (patch: Partial<Remembered>) => setForm((f) => ({ ...f, ...patch }));
@@ -52,30 +64,41 @@ export function ConnectBar({ server, connecting, error, onConnect, onDisconnect 
           {PROTOCOLS[server.protocol].label}
         </span>
         <strong>
+          {server.site && `${server.site}, `}
           {server.user}@{server.host}
         </strong>
-        <button type="button" onClick={onDisconnect}>
+        <button type="button" onClick={props.onSync}>
+          Sincronizar carpetas…
+        </button>
+        <button type="button" onClick={props.onSites}>
+          Sitios…
+        </button>
+        <button type="button" onClick={props.onDisconnect}>
           Desconectar
         </button>
       </header>
     );
   }
 
-  const submit = (event: FormEvent) => {
-    event.preventDefault();
+  const read = (): ConnectParams => {
     // Se admite pegar direcciones como sftp://servidor/.
     const host = form.host.trim().replace(/^[a-z]+:\/\//i, "").replace(/\/.*$/, "");
     const next = { ...form, host, user: form.user.trim() };
     setForm(next);
     localStorage.setItem(STORAGE, JSON.stringify(next));
-    onConnect({
+    return {
       protocol: next.protocol,
       host,
       port: Number(next.port),
       user: next.user,
       password,
       keyFile: next.protocol === "sftp" && next.keyFile ? next.keyFile : null,
-    });
+    };
+  };
+
+  const submit = (event: FormEvent) => {
+    event.preventDefault();
+    props.onConnect(read());
   };
 
   const pickKey = async () => {
@@ -88,6 +111,9 @@ export function ConnectBar({ server, connecting, error, onConnect, onDisconnect 
   return (
     <header>
       <form className="connect" onSubmit={submit}>
+        <button type="button" onClick={props.onSites}>
+          Sitios…
+        </button>
         <label>
           Protocolo
           <select
@@ -155,6 +181,9 @@ export function ConnectBar({ server, connecting, error, onConnect, onDisconnect 
               Usar clave…
             </button>
           ))}
+        <button type="button" disabled={form.host.trim() === ""} onClick={() => props.onSaveSite(read())}>
+          Guardar sitio…
+        </button>
         <button type="submit" className="primary" disabled={connecting}>
           {connecting ? "Conectando…" : "Conectar"}
         </button>

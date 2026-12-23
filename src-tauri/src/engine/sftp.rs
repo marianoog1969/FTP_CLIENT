@@ -10,13 +10,13 @@ use russh::{
 };
 use russh_sftp::{
     client::{error::Error as SftpError, SftpSession},
-    protocol::{FileAttributes, StatusCode},
+    protocol::{FileAttributes, OpenFlags, StatusCode},
 };
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 use super::{
-    copy, download_error, join, network_error, open_tcp, upload_error, Context, Entry, EntryKind, Progress,
-    RemoteClient, STALL_TIMEOUT,
+    copy, download_error, join, network_error, open_partial, open_source, open_tcp, permission_text,
+    upload_error, Context, CopyError, Entry, EntryKind, Progress, RemoteClient, Stat, STALL_TIMEOUT,
 };
 use crate::error::{local_error, AppError, Result, TrustSubject};
 
@@ -221,20 +221,97 @@ impl RemoteClient for SftpClient {
         self.sftp.remove_file(path).await.map_err(|e| sftp_error(path, e))
     }
 
-    async fn download(&mut self, remote: &str, local: &Path, progress: Progress<'_>) -> Result<u64> {
+    async fn remove_dir(&mut self, path: &str) -> Result<()> {
+        self.sftp.remove_dir(path).await.map_err(|e| sftp_error(path, e))
+    }
+
+    async fn rename(&mut self, from: &str, to: &str) -> Result<()> {
+        self.sftp.rename(from, to).await.map_err(|e| sftp_error(from, e))
+    }
+
+    async fn chmod(&mut self, path: &str, mode: u32) -> Result<()> {
+        let current = self.sftp.metadata(path).await.map_err(|e| sftp_error(path, e))?;
+        // Se conservan los bits especiales (setuid, setgid y sticky).
+        let special = current.permissions.unwrap_or(0) & 0o7000;
+        let change = FileAttributes { permissions: Some(special | mode), ..FileAttributes::empty() };
+        self.sftp.set_metadata(path, change).await.map_err(|e| sftp_error(path, e))
+    }
+
+    async fn stat(&mut self, path: &str) -> Result<Option<Stat>> {
+        match self.sftp.metadata(path).await {
+            Ok(attrs) => Ok(attrs.size.map(|size| Stat { size, modified: attrs.mtime.map(|s| i64::from(s) * 1000) })),
+            Err(SftpError::Status(s)) if s.status_code == StatusCode::NoSuchFile => Ok(None),
+            Err(e) => Err(sftp_error(path, e)),
+        }
+    }
+
+    async fn set_modified(&mut self, path: &str, modified: i64) -> Result<()> {
+        let Ok(seconds) = u32::try_from(modified / 1000) else { return Ok(()) };
+        // El protocolo manda las dos fechas juntas.
+        let change =
+            FileAttributes { atime: Some(seconds), mtime: Some(seconds), ..FileAttributes::empty() };
+        match self.sftp.set_metadata(path, change).await.map_err(|e| sftp_error(path, e)) {
+            Err(e) if e.is_lost() => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    fn exact_times(&self) -> bool {
+        true
+    }
+
+    fn hides_links(&self) -> bool {
+        false
+    }
+
+    async fn read_tail(&mut self, path: &str, offset: u64) -> Result<Vec<u8>> {
+        let mut source = self.sftp.open(path).await.map_err(|e| sftp_error(path, e))?;
+        source.seek(std::io::SeekFrom::Start(offset)).await.map_err(network_error)?;
+        let mut tail = Vec::new();
+        copy(&mut source, &mut tail, &|_| {})
+            .await
+            .map_err(|(CopyError::Read(e) | CopyError::Write(e))| network_error(e))?;
+        let _ = source.close().await;
+        Ok(tail)
+    }
+
+    async fn download(
+        &mut self,
+        remote: &str,
+        local: &Path,
+        offset: u64,
+        progress: Progress<'_>,
+    ) -> Result<u64> {
         let mut source = self.sftp.open(remote).await.map_err(|e| sftp_error(remote, e))?;
-        let mut file = tokio::fs::File::create(local).await.map_err(|e| local_error(local, e))?;
+        if offset > 0 {
+            source.seek(std::io::SeekFrom::Start(offset)).await.map_err(network_error)?;
+        }
+        let mut file = open_partial(local, offset).await?;
         let total = copy(&mut source, &mut file, progress)
             .await
             .map_err(|e| download_error(local, e))?;
         file.flush().await.map_err(|e| local_error(local, e))?;
         let _ = source.close().await;
-        Ok(total)
+        Ok(offset + total)
     }
 
-    async fn upload(&mut self, local: &Path, remote: &str, progress: Progress<'_>) -> Result<u64> {
-        let mut file = tokio::fs::File::open(local).await.map_err(|e| local_error(local, e))?;
-        let mut target = self.sftp.create(remote).await.map_err(|e| sftp_error(remote, e))?;
+    async fn upload(
+        &mut self,
+        local: &Path,
+        remote: &str,
+        offset: u64,
+        progress: Progress<'_>,
+    ) -> Result<u64> {
+        let mut file = open_source(local, offset).await?;
+        let mut flags = OpenFlags::CREATE | OpenFlags::WRITE;
+        if offset == 0 {
+            flags |= OpenFlags::TRUNCATE;
+        }
+        let mut target =
+            self.sftp.open_with_flags(remote, flags).await.map_err(|e| sftp_error(remote, e))?;
+        if offset > 0 {
+            target.seek(std::io::SeekFrom::Start(offset)).await.map_err(network_error)?;
+        }
         let total = copy(&mut file, &mut target, progress)
             .await
             .map_err(|e| upload_error(local, e))?;
@@ -243,6 +320,10 @@ impl RemoteClient for SftpClient {
             .close()
             .await
             .map_err(|e| AppError::other(format!("El servidor no ha podido guardar {remote}: {e}")))?;
+        let total = offset + total;
+        if offset > 0 && self.stat(remote).await?.is_some_and(|s| s.size != total) {
+            return Err(AppError::CannotResume);
+        }
         Ok(total)
     }
 
@@ -255,6 +336,11 @@ impl RemoteClient for SftpClient {
 
 fn ssh_error(error: impl std::fmt::Display) -> AppError {
     AppError::lost(format!("Se ha perdido la conexión SSH: {error}"))
+}
+
+pub(super) fn is_cut(error: &std::io::Error) -> bool {
+    let inner = error.get_ref().and_then(|e| e.downcast_ref::<SftpError>());
+    inner.is_some_and(|e| !matches!(e, SftpError::Status(_) | SftpError::Limited(_)))
 }
 
 fn sftp_error(path: &str, error: SftpError) -> AppError {
@@ -270,21 +356,5 @@ fn sftp_error(path: &str, error: SftpError) -> AppError {
         SftpError::Timeout => network_error(std::io::ErrorKind::TimedOut.into()),
         SftpError::Limited(e) => AppError::other(e),
         e => ssh_error(e),
-    }
-}
-
-fn permission_text(mode: u32) -> String {
-    (0..9)
-        .rev()
-        .zip("rwx".chars().cycle())
-        .map(|(bit, letter)| if mode & (1 << bit) != 0 { letter } else { '-' })
-        .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn formats_permissions() {
-        assert_eq!(super::permission_text(0o100754), "rwxr-xr--");
     }
 }

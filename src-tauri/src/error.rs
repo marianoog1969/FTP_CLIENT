@@ -19,6 +19,8 @@ pub enum AppError {
     /// La conexión se ha caído: tiene sentido reconectar y reintentar.
     Lost { message: String },
     Cancelled,
+    /// Lo que quedó a medias no se puede continuar: hay que empezar el archivo de nuevo.
+    CannotResume,
     Other { message: String },
 }
 
@@ -52,6 +54,7 @@ impl std::fmt::Display for AppError {
             Self::Auth { message } | Self::Lost { message } | Self::Other { message } => {
                 f.write_str(message)
             }
+            Self::CannotResume => f.write_str("No se puede reanudar el archivo."),
             Self::Cancelled => f.write_str("Cancelado."),
         }
     }

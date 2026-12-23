@@ -1,7 +1,7 @@
 //! Subidas y bajadas: primero se prepara un plan y después se ejecuta.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -11,12 +11,14 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use tokio_util::sync::CancellationToken;
+use tokio::sync::watch;
 
 use crate::{
-    engine::{join, Entry, EntryKind},
+    engine::{join, Entry, EntryKind, RemoteClient, Stat},
     error::{local_error, AppError, Result},
-    local::{safe_name, unique},
+    local::{self, safe_name, unique},
+    marks::{local_stat, Mark, Marks},
+    ops,
     session::{timed, Session, TransferLease},
 };
 
@@ -37,21 +39,52 @@ pub struct Request {
     pub target_dir: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Status {
+    Pending,
+    Done,
+    /// El usuario ha preferido no reemplazarlo.
+    Skipped,
+    Failed(String),
+}
+
 #[derive(Debug, Clone)]
-struct PlannedFile {
+pub struct PlannedFile {
     local: PathBuf,
     remote: String,
     size: u64,
+    /// Fecha en el origen, si el listado la da con exactitud.
+    modified: Option<i64>,
     exists: bool,
+    status: Status,
+    /// Puede haber dejado una copia a medias en el destino.
+    started: bool,
 }
 
-#[derive(Debug, Default)]
+impl PlannedFile {
+    pub fn new(local: PathBuf, remote: String, size: u64, modified: Option<i64>, exists: bool) -> Self {
+        Self { local, remote, size, modified, exists, status: Status::Pending, started: false }
+    }
+}
+
+/// Lo que hay que copiar y lo que ya se ha copiado: se puede ejecutar por partes.
+#[derive(Debug)]
 pub struct Plan {
-    local_dirs: Vec<PathBuf>,
-    remote_dirs: Vec<String>,
+    pub direction: Direction,
+    pub local_dirs: Vec<PathBuf>,
+    pub remote_dirs: Vec<String>,
     files: Vec<PlannedFile>,
+    /// Elementos que sobran en el destino. Se borran al final y solo si todo se ha copiado.
+    pub deletions: Vec<Deletion>,
     /// Lo que no se puede copiar, con su motivo.
     skipped: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Deletion {
+    /// Va a la papelera de Windows.
+    Local(PathBuf),
+    Remote { dir: String, name: String },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -78,29 +111,113 @@ pub struct Snapshot {
     pub files_total: usize,
     pub bytes_done: u64,
     pub bytes_total: u64,
+    /// Bytes por segundo en los últimos segundos.
+    pub speed: Option<u64>,
+    /// Motivo por el que está parada, mientras espera para reintentar.
+    pub notice: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Signal {
+    Run,
+    Pause,
+    Cancel,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum End {
+    Done,
+    Paused,
+    Cancelled,
+    /// No se ha podido seguir. Lo que falta continúa pendiente.
+    Stopped(String),
+}
+
+#[derive(Debug, Clone)]
 pub struct Outcome {
+    pub end: End,
     pub copied: usize,
     pub skipped: usize,
-    pub cancelled: bool,
+    pub failed: usize,
     pub problems: Vec<String>,
 }
+
+/// A partir de este tamaño compensa poder reanudar un archivo.
+const RESUMABLE: u64 = 1 << 20;
+/// Al reanudar una subida se repite el final de lo que ya había: con SFTP puede haber escrituras
+/// que nunca llegaron a completarse, y son como mucho las que se envían a la vez.
+const REWRITE: u64 = 4 << 20;
+/// Trozo final que se compara antes de reanudar una subida.
+const TAIL: u64 = 64 << 10;
+/// En redes muy rápidas se avisa también cada tantos bytes, sin esperar al reloj.
+const REPORT_EVERY: u64 = 16 << 20;
+/// Segundos de espera antes de cada reintento. La cuenta empieza de nuevo si se avanza.
+const RETRY_DELAYS: [u64; 5] = [2, 5, 10, 20, 40];
 
 const MAX_FILES: usize = 200_000;
 
 impl Plan {
+    pub fn new(direction: Direction) -> Self {
+        Self {
+            direction,
+            local_dirs: Vec::new(),
+            remote_dirs: Vec::new(),
+            files: Vec::new(),
+            deletions: Vec::new(),
+            skipped: Vec::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+            && self.deletions.is_empty()
+            && self.local_dirs.is_empty()
+            && self.remote_dirs.is_empty()
+    }
+
+    pub fn resolve(&mut self, on_conflict: OnConflict) {
+        if on_conflict == OnConflict::Skip {
+            for file in self.files.iter_mut().filter(|f| f.exists) {
+                file.status = Status::Skipped;
+            }
+        }
+    }
+
+    /// Deja lo que falló listo para otro intento.
+    pub fn retry(&mut self) {
+        for file in &mut self.files {
+            if matches!(file.status, Status::Failed(_)) {
+                file.status = Status::Pending;
+            }
+        }
+    }
+
+    fn outcome(&self, end: End, mut extra: Vec<String>) -> Outcome {
+        let count = |wanted: fn(&Status) -> bool| self.files.iter().filter(|f| wanted(&f.status)).count();
+        let mut problems = self.skipped.clone();
+        problems.append(&mut extra);
+        problems.extend(self.files.iter().filter_map(|f| match &f.status {
+            Status::Failed(reason) => Some(format!("{}: {reason}", f.name())),
+            _ => None,
+        }));
+        Outcome {
+            end,
+            copied: count(|s| *s == Status::Done),
+            skipped: count(|s| *s == Status::Skipped),
+            failed: count(|s| matches!(s, Status::Failed(_))),
+            problems,
+        }
+    }
+
     pub fn summary(&self) -> PlanSummary {
         PlanSummary {
             files: self.files.len(),
             bytes: self.files.iter().map(|f| f.size).sum(),
-            conflicts: self.files.iter().filter(|f| f.exists).map(|f| f.remote_or_local_name()).collect(),
+            conflicts: self.files.iter().filter(|f| f.exists).map(|f| f.name()).collect(),
         }
     }
 
-    fn push(&mut self, file: PlannedFile) -> Result<()> {
+    pub fn push(&mut self, file: PlannedFile) -> Result<()> {
         if self.files.len() >= MAX_FILES {
             return Err(AppError::other("Hay demasiados archivos. Cópialos en varias veces."));
         }
@@ -110,20 +227,47 @@ impl Plan {
 }
 
 impl PlannedFile {
-    fn remote_or_local_name(&self) -> String {
+    fn name(&self) -> String {
         self.local.file_name().unwrap_or_default().to_string_lossy().into_owned()
     }
 }
 
-pub async fn plan(session: &Session, request: &Request) -> Result<Plan> {
+/// Ejecuta algo que usa la conexión y lo repite, con esperas crecientes, si esta se cae.
+/// Es una macro porque cada intento toma prestada la conexión de nuevo.
+macro_rules! with_retries {
+    ($lease:ident, $meter:ident, $attempt:expr) => {{
+        let mut attempts = 0;
+        loop {
+            let before = $meter.moved();
+            match $attempt.await {
+                Err(e) if e.is_lost() => {
+                    $lease.discard();
+                    $meter.restart();
+                    if $meter.moved() > before {
+                        attempts = 0;
+                    }
+                    if !wait_to_retry($meter, attempts, &e).await {
+                        break Err(e);
+                    }
+                    attempts += 1;
+                }
+                result => break result,
+            }
+        }
+    }};
+}
+
+/// `marks` dice qué archivos del destino son nuestros y quedaron a medias: se continúan sin
+/// preguntar si hay que reemplazarlos.
+pub async fn plan(session: &Session, marks: &Marks, request: &Request) -> Result<Plan> {
     match request.direction {
-        Direction::Upload => plan_upload(session, request).await,
+        Direction::Upload => plan_upload(session, marks, request).await,
         Direction::Download => plan_download(session, request).await,
     }
 }
 
 async fn plan_download(session: &Session, request: &Request) -> Result<Plan> {
-    let mut plan = Plan::default();
+    let mut plan = Plan::new(request.direction);
     let wanted: HashSet<&str> = request.names.iter().map(String::as_str).collect();
     let (root, entries) = session.list(&request.source_dir).await?;
     let entries: Vec<Entry> = entries.into_iter().filter(|e| wanted.contains(e.name.as_str())).collect();
@@ -148,15 +292,16 @@ async fn plan_download(session: &Session, request: &Request) -> Result<Plan> {
                 plan.local_dirs.push(local.clone());
                 pending.push((real, local, children, false));
             } else {
-                plan.push(PlannedFile { exists: local.exists(), local, remote, size: entry.size })?;
+                let exists = local.exists();
+                plan.push(PlannedFile::new(local, remote, entry.size, entry.modified, exists))?;
             }
         }
     }
     Ok(plan)
 }
 
-async fn plan_upload(session: &Session, request: &Request) -> Result<Plan> {
-    let mut plan = Plan::default();
+async fn plan_upload(session: &Session, marks: &Marks, request: &Request) -> Result<Plan> {
+    let mut plan = Plan::new(request.direction);
     let source = PathBuf::from(&request.source_dir);
     let roots: Vec<PathBuf> = request.names.iter().map(|n| source.join(n)).collect();
     let mut pending = vec![(request.target_dir.clone(), roots, true, true)];
@@ -206,45 +351,92 @@ async fn plan_upload(session: &Session, request: &Request) -> Result<Plan> {
             } else if there == Some(EntryKind::Dir) {
                 plan.skipped.push(format!("{remote}: ya hay una carpeta con ese nombre en el servidor."));
             } else {
-                plan.push(PlannedFile { local, remote, size: meta.len(), exists: there.is_some() })?;
+                let exists = there.is_some() && !is_ours(session, marks, &local, &remote);
+                plan.push(PlannedFile::new(local, remote, meta.len(), local::modified(&meta), exists))?;
             }
         }
     }
     Ok(plan)
 }
 
+/// Identifica un archivo del servidor en los registros de archivos a medias.
+pub fn remote_key(session: &Session, remote: &str) -> String {
+    format!("{} {remote}", session.ctx.server_key())
+}
+
+/// Lo que hay en el servidor es una subida de este mismo archivo que quedó a medias.
+pub fn is_ours(session: &Session, marks: &Marks, local: &Path, remote: &str) -> bool {
+    local_stat(local)
+        .and_then(|stat| Mark::new(&local.to_string_lossy(), stat))
+        .is_some_and(|mark| marks.matches(&remote_key(session, remote), &mark))
+}
+
 /// Lleva la cuenta y avisa a la interfaz sin saturarla.
 struct Meter<'a> {
-    state: Mutex<(Snapshot, Instant)>,
+    state: Mutex<MeterState>,
     /// Bytes del archivo en curso, por si hay que descontarlos.
     file_bytes: AtomicU64,
     report: &'a (dyn Fn(Snapshot) + Send + Sync),
 }
 
+struct MeterState {
+    snapshot: Snapshot,
+    reported: Instant,
+    reported_moved: u64,
+    /// Bytes que han viajado de verdad, sin contar lo que ya estaba al reanudar.
+    moved: u64,
+    samples: VecDeque<(Instant, u64)>,
+}
+
 impl Meter<'_> {
-    fn update(&self, force: bool, change: impl FnOnce(&mut Snapshot)) {
+    fn update(&self, force: bool, change: impl FnOnce(&mut MeterState)) {
         let mut state = self.state.lock().unwrap();
-        change(&mut state.0);
-        if force || state.1.elapsed() >= Duration::from_millis(120) {
-            state.1 = Instant::now();
-            (self.report)(state.0.clone());
+        change(&mut state);
+        let now = Instant::now();
+        let quiet = now - state.reported < Duration::from_millis(120);
+        if force || !quiet || state.moved - state.reported_moved >= REPORT_EVERY {
+            state.reported = now;
+            state.reported_moved = state.moved;
+            let moved = state.moved;
+            state.samples.push_back((now, moved));
+            while state.samples.len() > 2 && now - state.samples[0].0 > Duration::from_secs(5) {
+                state.samples.pop_front();
+            }
+            let (since, before) = state.samples[0];
+            let seconds = (now - since).as_secs_f64();
+            state.snapshot.speed = (seconds >= 1.0).then(|| ((moved - before) as f64 / seconds) as u64);
+            (self.report)(state.snapshot.clone());
         }
     }
 
     fn start(&self, name: String) {
         self.file_bytes.store(0, Ordering::Relaxed);
-        self.update(true, |s| s.current = name);
+        self.update(true, |s| {
+            s.snapshot.current = name;
+            s.snapshot.notice = None;
+        });
     }
 
     fn add(&self, bytes: u64) {
         self.file_bytes.fetch_add(bytes, Ordering::Relaxed);
-        self.update(false, |s| s.bytes_done += bytes);
+        self.update(false, |s| {
+            s.snapshot.bytes_done += bytes;
+            s.snapshot.notice = None;
+            s.moved += bytes;
+        });
+    }
+
+    /// Cuenta la parte del archivo que ya estaba copiada.
+    fn already(&self, bytes: u64) {
+        self.file_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.update(true, |s| s.snapshot.bytes_done += bytes);
     }
 
     /// Cierra el archivo contando su tamaño previsto, haya ido bien o mal.
     fn finish(&self, planned: u64) {
         let counted = self.file_bytes.swap(0, Ordering::Relaxed);
         self.update(true, |s| {
+            let s = &mut s.snapshot;
             s.files_done += 1;
             s.bytes_done = (s.bytes_done - counted + planned).min(s.bytes_total);
         });
@@ -252,154 +444,342 @@ impl Meter<'_> {
 
     fn restart(&self) {
         let counted = self.file_bytes.swap(0, Ordering::Relaxed);
-        self.update(true, |s| s.bytes_done -= counted);
+        self.update(true, |s| s.snapshot.bytes_done -= counted);
+    }
+
+    fn notice(&self, text: String) {
+        self.update(true, |s| {
+            s.samples.clear();
+            s.snapshot.notice = Some(text);
+        });
+    }
+
+    fn moved(&self) -> u64 {
+        self.state.lock().unwrap().moved
     }
 }
 
+async fn stopped(signal: &mut watch::Receiver<Signal>) -> Signal {
+    match signal.wait_for(|s| *s != Signal::Run).await {
+        Ok(signal) => *signal,
+        Err(_) => Signal::Cancel,
+    }
+}
+
+/// Copia lo que falte del plan. Tras una pausa o un fallo se puede volver a llamar para seguir.
 pub async fn run(
     session: &Session,
-    direction: Direction,
-    plan: Plan,
-    on_conflict: OnConflict,
-    cancel: &CancellationToken,
+    marks: &Marks,
+    plan: &mut Plan,
+    mut signal: watch::Receiver<Signal>,
     report: &(dyn Fn(Snapshot) + Send + Sync),
 ) -> Outcome {
-    let mut outcome = Outcome { problems: plan.skipped, ..Default::default() };
-    let (files, omitted): (Vec<_>, Vec<_>) =
-        plan.files.into_iter().partition(|f| !(f.exists && on_conflict == OnConflict::Skip));
-    outcome.skipped = omitted.len();
-
+    let mut notes = Vec::new();
     let mut lease = tokio::select! {
         lease = session.lease() => lease,
-        _ = cancel.cancelled() => {
-            outcome.cancelled = true;
-            return outcome;
+        reason = stopped(&mut signal) => {
+            let end = if reason == Signal::Pause { End::Paused } else { End::Cancelled };
+            if end == End::Cancelled && plan.files.iter().any(|f| f.started && f.status == Status::Pending) {
+                // Hay restos que limpiar, y para eso hace falta la conexión.
+                let mut lease = session.lease().await;
+                clean_started(session, marks, &mut lease, plan, &mut notes).await;
+            }
+            return plan.outcome(end, notes);
         }
     };
+    let wanted = |f: &&PlannedFile| f.status != Status::Skipped;
+    let closed = |f: &&PlannedFile| matches!(f.status, Status::Done | Status::Failed(_));
     let meter = Meter {
-        state: Mutex::new((
-            Snapshot {
-                files_total: files.len(),
-                bytes_total: files.iter().map(|f| f.size).sum(),
+        state: Mutex::new(MeterState {
+            snapshot: Snapshot {
+                files_total: plan.files.iter().filter(wanted).count(),
+                bytes_total: plan.files.iter().filter(wanted).map(|f| f.size).sum(),
+                files_done: plan.files.iter().filter(closed).count(),
+                bytes_done: plan.files.iter().filter(closed).map(|f| f.size).sum(),
                 ..Default::default()
             },
-            Instant::now(),
-        )),
+            reported: Instant::now(),
+            reported_moved: 0,
+            moved: 0,
+            samples: VecDeque::new(),
+        }),
         file_bytes: AtomicU64::new(0),
         report,
     };
 
+    let end = tokio::select! {
+        end = work(session, marks, &mut lease, plan, &meter, &mut notes) => end,
+        reason = stopped(&mut signal) => {
+            // El trabajo se ha cortado en cualquier punto: esa conexión ya no es fiable.
+            lease.discard();
+            if reason == Signal::Pause { End::Paused } else { End::Cancelled }
+        }
+    };
+    if end == End::Cancelled {
+        clean_started(session, marks, &mut lease, plan, &mut notes).await;
+    }
+    plan.outcome(end, notes)
+}
+
+async fn work(
+    session: &Session,
+    marks: &Marks,
+    lease: &mut TransferLease<'_>,
+    plan: &mut Plan,
+    meter: &Meter<'_>,
+    notes: &mut Vec<String>,
+) -> End {
     for dir in &plan.local_dirs {
         if let Err(e) = std::fs::create_dir_all(dir) {
-            outcome.problems.push(local_error(dir, e).to_string());
+            notes.push(local_error(dir, e).to_string());
         }
     }
+    let mut dirs = Vec::new();
     for dir in &plan.remote_dirs {
-        let made = tokio::select! {
-            made = make_remote_dir(&mut lease, dir) => made,
-            _ = cancel.cancelled() => Err(AppError::Cancelled),
-        };
-        match made {
+        match with_retries!(lease, meter, make_remote_dir(lease, dir)) {
             Ok(()) => {}
-            Err(AppError::Cancelled) => {
-                lease.discard();
-                outcome.cancelled = true;
-                return outcome;
+            Err(e @ AppError::Other { .. }) => {
+                notes.push(format!("{dir}: {e}"));
+                dirs.push(dir.clone());
             }
-            Err(e) => {
-                let fatal = !matches!(e, AppError::Other { .. });
-                outcome.problems.push(format!("{dir}: {e}"));
-                if fatal {
-                    return outcome;
-                }
-            }
+            Err(e) => return End::Stopped(e.to_string()),
         }
     }
+    // Solo quedan las que han fallado, para probar otra vez si se reintenta.
+    plan.remote_dirs = dirs;
 
-    for file in &files {
-        meter.start(file.remote_or_local_name());
-        let mut attempts = 0;
-        let result = loop {
-            attempts += 1;
-            let result = tokio::select! {
-                result = copy_file(&mut lease, direction, file, &meter) => result,
-                _ = cancel.cancelled() => Err(AppError::Cancelled),
-            };
-            match &result {
-                Err(e) if e.is_lost() || matches!(e, AppError::Cancelled) => lease.discard(),
-                _ => {}
-            }
-            match &result {
-                Err(e) if e.is_lost() && attempts < 2 => meter.restart(),
-                _ => break result,
-            }
-        };
+    let direction = plan.direction;
+    for file in plan.files.iter_mut().filter(|f| f.status == Status::Pending) {
+        meter.start(file.name());
+        file.started = true;
+        let result = with_retries!(lease, meter, copy_file(session, marks, lease, direction, file, meter));
         match result {
-            Ok(()) => outcome.copied += 1,
-            Err(e) => {
-                let cancelled = matches!(e, AppError::Cancelled);
-                // Un error de disco o de permisos es de este archivo; los demás, de la conexión.
-                let fatal = !matches!(e, AppError::Other { .. });
-                clean_partial(&mut lease, direction, file, &mut outcome).await;
-                if cancelled {
-                    outcome.cancelled = true;
-                    return outcome;
-                }
-                outcome.problems.push(format!("{}: {e}", file.remote_or_local_name()));
-                if fatal {
-                    return outcome;
-                }
+            Ok(()) => file.status = Status::Done,
+            // Un error de disco o de permisos es de este archivo; los demás, de la conexión.
+            Err(e @ AppError::Other { .. }) => {
+                file.status = Status::Failed(e.to_string());
+                clean_partial(session, marks, lease, direction, file, notes).await;
             }
+            Err(e) => return End::Stopped(e.to_string()),
         }
+        file.started = false;
         meter.finish(file.size);
     }
-    outcome
+
+    if !plan.deletions.is_empty() {
+        if plan.files.iter().any(|f| matches!(f.status, Status::Failed(_))) || !notes.is_empty() {
+            notes.push("No se ha borrado nada en el destino porque ha habido fallos al copiar.".into());
+            return End::Done;
+        }
+        meter.start("Borrando lo que sobra".into());
+        while let Some(deletion) = plan.deletions.last().cloned() {
+            match with_retries!(lease, meter, delete(lease, &deletion)) {
+                Ok(mut problems) => notes.append(&mut problems),
+                Err(e @ AppError::Other { .. }) => notes.push(e.to_string()),
+                Err(e) => return End::Stopped(e.to_string()),
+            }
+            plan.deletions.pop();
+        }
+    }
+    End::Done
+}
+
+/// Pausa antes de volver a intentar algo tras un corte. Devuelve falso si ya no quedan intentos.
+async fn wait_to_retry(meter: &Meter<'_>, attempt: usize, error: &AppError) -> bool {
+    let Some(seconds) = RETRY_DELAYS.get(attempt) else { return false };
+    for left in (1..=*seconds).rev() {
+        meter.notice(format!("{error} Reintento {} de {} en {left} s", attempt + 1, RETRY_DELAYS.len()));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    meter.notice("Reconectando…".into());
+    true
 }
 
 async fn make_remote_dir(lease: &mut TransferLease<'_>, dir: &str) -> Result<()> {
-    let result = timed(lease.client().await?.mkdir(dir)).await;
-    match result {
-        Err(e) if e.is_lost() => {
-            lease.discard();
-            timed(lease.client().await?.mkdir(dir)).await
-        }
+    let client = lease.client().await?;
+    match timed(client.mkdir(dir)).await {
+        // Puede haberla creado otra transferencia, o un intento cuya respuesta se perdió.
+        Err(e) if !e.is_lost() => match timed(client.list(dir)).await {
+            Ok(_) => Ok(()),
+            Err(lost) if lost.is_lost() => Err(lost),
+            Err(_) => Err(e),
+        },
         other => other,
+    }
+}
+
+async fn delete(lease: &mut TransferLease<'_>, deletion: &Deletion) -> Result<Vec<String>> {
+    match deletion {
+        Deletion::Local(path) => local::recycle(vec![path.clone()]).await.map(|()| Vec::new()),
+        Deletion::Remote { dir, name } => {
+            let report = ops::delete(lease.client().await?, dir, std::slice::from_ref(name)).await?;
+            Ok(report.problems)
+        }
     }
 }
 
 /// Las descargas se escriben aparte y sustituyen al destino solo cuando están completas.
 fn partial_path(local: &Path) -> PathBuf {
     let mut name = local.file_name().unwrap_or_default().to_owned();
-    name.push(".parcial");
+    name.push(PARTIAL);
     local.with_file_name(name)
 }
 
+pub const PARTIAL: &str = ".parcial";
+
 async fn copy_file(
+    session: &Session,
+    marks: &Marks,
     lease: &mut TransferLease<'_>,
     direction: Direction,
     file: &PlannedFile,
     meter: &Meter<'_>,
 ) -> Result<()> {
-    let progress = |bytes| meter.add(bytes);
     let client = lease.client().await?;
-    match direction {
-        Direction::Upload => client.upload(&file.local, &file.remote, &progress).await.map(|_| ()),
-        Direction::Download => {
-            let partial = partial_path(&file.local);
-            client.download(&file.remote, &partial, &progress).await?;
-            tokio::fs::rename(&partial, &file.local)
-                .await
-                .map_err(|e| local_error(&file.local, e))
+    let result = match direction {
+        Direction::Upload => upload(session, marks, client, file, meter).await,
+        Direction::Download => download(session, marks, client, file, meter).await,
+    };
+    match result {
+        // Sin el registro, el segundo intento empieza el archivo desde el principio.
+        Err(AppError::CannotResume) => {
+            (session.ctx.log)(format!("{}: no se puede reanudar, se empieza de nuevo", file.name()));
+            meter.restart();
+            marks.forget(&target_key(session, direction, file));
+            match direction {
+                Direction::Upload => upload(session, marks, client, file, meter).await,
+                Direction::Download => download(session, marks, client, file, meter).await,
+            }
         }
+        other => other,
+    }
+}
+
+fn target_key(session: &Session, direction: Direction, file: &PlannedFile) -> String {
+    match direction {
+        Direction::Upload => remote_key(session, &file.remote),
+        Direction::Download => file.local.to_string_lossy().into_owned(),
+    }
+}
+
+async fn upload(
+    session: &Session,
+    marks: &Marks,
+    client: &mut dyn RemoteClient,
+    file: &PlannedFile,
+    meter: &Meter<'_>,
+) -> Result<()> {
+    let target = target_key(session, Direction::Upload, file);
+    let stat = local_stat(&file.local);
+    let mark = stat
+        .filter(|s| s.size >= RESUMABLE)
+        .and_then(|stat| Mark::new(&file.local.to_string_lossy(), stat));
+    let mut offset = 0;
+    match (mark, stat) {
+        (Some(mark), Some(stat)) => {
+            if marks.matches(&target, &mark) {
+                offset = upload_offset(client, file, stat.size).await?;
+            }
+            marks.set(&target, mark);
+        }
+        _ => marks.forget(&target),
+    }
+    meter.already(offset);
+    client.upload(&file.local, &file.remote, offset, &|bytes| meter.add(bytes)).await?;
+    marks.forget(&target);
+    if let Some(modified) = stat.and_then(|s| s.modified) {
+        timed(client.set_modified(&file.remote, modified)).await?;
+    }
+    Ok(())
+}
+
+/// Desde dónde seguir una subida. Cero si lo que hay en el servidor no es el principio del archivo.
+async fn upload_offset(client: &mut dyn RemoteClient, file: &PlannedFile, size: u64) -> Result<u64> {
+    let there = match timed(client.stat(&file.remote)).await? {
+        Some(Stat { size: there, .. }) if there > REWRITE && there <= size => there,
+        _ => return Ok(0),
+    };
+    let from = there - TAIL;
+    let theirs = match timed(client.read_tail(&file.remote, from)).await {
+        Ok(tail) => tail,
+        Err(e) if e.is_lost() => return Err(e),
+        Err(_) => return Ok(0),
+    };
+    let ours = read_range(&file.local, from, TAIL).await.map_err(|e| local_error(&file.local, e))?;
+    Ok(if ours == theirs { there - REWRITE } else { 0 })
+}
+
+async fn read_range(path: &Path, from: u64, length: u64) -> std::io::Result<Vec<u8>> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let mut file = tokio::fs::File::open(path).await?;
+    file.seek(std::io::SeekFrom::Start(from)).await?;
+    let mut bytes = Vec::new();
+    file.take(length).read_to_end(&mut bytes).await?;
+    Ok(bytes)
+}
+
+async fn download(
+    session: &Session,
+    marks: &Marks,
+    client: &mut dyn RemoteClient,
+    file: &PlannedFile,
+    meter: &Meter<'_>,
+) -> Result<()> {
+    let target = target_key(session, Direction::Download, file);
+    let partial = partial_path(&file.local);
+    let stat = if file.size >= RESUMABLE || !client.exact_times() {
+        timed(client.stat(&file.remote)).await?
+    } else {
+        Some(Stat { size: file.size, modified: file.modified })
+    };
+    let mark = stat
+        .filter(|s| s.size >= RESUMABLE)
+        .and_then(|stat| Mark::new(&remote_key(session, &file.remote), stat));
+    let mut offset = 0;
+    match (mark, stat) {
+        (Some(mark), Some(stat)) => {
+            if marks.matches(&target, &mark) {
+                offset = local_stat(&partial).map(|p| p.size).filter(|p| *p <= stat.size).unwrap_or(0);
+            }
+            marks.set(&target, mark);
+        }
+        _ => marks.forget(&target),
+    }
+    meter.already(offset);
+    if offset == 0 || stat.is_none_or(|s| s.size != offset) {
+        client.download(&file.remote, &partial, offset, &|bytes| meter.add(bytes)).await?;
+    }
+    tokio::fs::rename(&partial, &file.local).await.map_err(|e| local_error(&file.local, e))?;
+    marks.forget(&target);
+    if let Some(modified) = stat.and_then(|s| s.modified) {
+        local::set_modified(&file.local, modified);
+    }
+    Ok(())
+}
+
+async fn clean_started(
+    session: &Session,
+    marks: &Marks,
+    lease: &mut TransferLease<'_>,
+    plan: &mut Plan,
+    notes: &mut Vec<String>,
+) {
+    let direction = plan.direction;
+    for file in plan.files.iter_mut().filter(|f| f.started && f.status == Status::Pending) {
+        clean_partial(session, marks, lease, direction, file, notes).await;
+        file.started = false;
     }
 }
 
 async fn clean_partial(
+    session: &Session,
+    marks: &Marks,
     lease: &mut TransferLease<'_>,
     direction: Direction,
     file: &PlannedFile,
-    outcome: &mut Outcome,
+    notes: &mut Vec<String>,
 ) {
+    marks.forget(&target_key(session, direction, file));
     match direction {
         Direction::Download => {
             // El archivo puede seguir abierto un instante tras cancelar.
@@ -413,7 +793,7 @@ async fn clean_partial(
                 }
             }
         }
-        Direction::Upload if file.exists => outcome.problems.push(format!(
+        Direction::Upload if file.exists => notes.push(format!(
             "{}: puede haber quedado incompleto en el servidor. Vuelve a subirlo.",
             file.remote
         )),
