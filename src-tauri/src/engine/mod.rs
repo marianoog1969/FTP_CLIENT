@@ -1,0 +1,238 @@
+//! Motor de conexión: una interfaz común para FTP, FTPS y SFTP.
+
+mod ftp;
+mod sftp;
+
+use std::{
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::TcpStream,
+};
+
+use crate::{
+    error::{local_error, AppError, Result},
+    trust::TrustStore,
+};
+
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Tiempo sin recibir ni enviar nada tras el que se da la conexión por perdida.
+pub const STALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Protocol {
+    Sftp,
+    /// FTPS explícito (AUTH TLS), normalmente en el puerto 21.
+    Ftps,
+    /// FTPS implícito, normalmente en el puerto 990.
+    FtpsImplicit,
+    Ftp,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectParams {
+    pub protocol: Protocol,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    #[serde(default)]
+    pub password: String,
+    /// Clave privada para SFTP. Si se indica, `password` es su frase de paso.
+    #[serde(default)]
+    pub key_file: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EntryKind {
+    Dir,
+    File,
+    /// Enlace cuyo destino no se conoce (solo FTP).
+    Link,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Entry {
+    pub name: String,
+    pub kind: EntryKind,
+    pub is_link: bool,
+    pub size: u64,
+    /// Milisegundos desde 1970.
+    pub modified: Option<i64>,
+    pub permissions: Option<String>,
+    pub hidden: bool,
+}
+
+/// Recibe los bytes a medida que se transfieren.
+pub type Progress<'a> = &'a (dyn Fn(u64) + Send + Sync);
+
+#[async_trait]
+pub trait RemoteClient: Send {
+    async fn home(&mut self) -> Result<String>;
+    /// Devuelve la ruta real de la carpeta y su contenido.
+    async fn list(&mut self, path: &str) -> Result<(String, Vec<Entry>)>;
+    async fn mkdir(&mut self, path: &str) -> Result<()>;
+    async fn remove_file(&mut self, path: &str) -> Result<()>;
+    /// Descarga en `local`, que se crea o se vacía.
+    async fn download(&mut self, remote: &str, local: &Path, progress: Progress<'_>) -> Result<u64>;
+    async fn upload(&mut self, local: &Path, remote: &str, progress: Progress<'_>) -> Result<u64>;
+    async fn quit(&mut self);
+}
+
+/// Datos que comparten todas las conexiones de una misma sesión.
+#[derive(Clone)]
+pub struct Context {
+    pub params: ConnectParams,
+    pub trust: Arc<TrustStore>,
+    pub log: Arc<dyn Fn(String) + Send + Sync>,
+    /// El servidor no usa UTF-8 en los nombres (solo FTP).
+    legacy_names: Arc<AtomicBool>,
+}
+
+impl Context {
+    pub fn new(
+        params: ConnectParams,
+        trust: Arc<TrustStore>,
+        log: Arc<dyn Fn(String) + Send + Sync>,
+    ) -> Self {
+        Self { params, trust, log, legacy_names: Arc::default() }
+    }
+
+    fn log(&self, line: impl Into<String>) {
+        (self.log)(line.into());
+    }
+
+    fn legacy(&self) -> bool {
+        self.legacy_names.load(Ordering::Relaxed)
+    }
+
+    /// Identifica al servidor en el almacén de confianza.
+    pub fn trust_key(&self) -> String {
+        let scheme = if self.params.protocol == Protocol::Sftp { "ssh" } else { "tls" };
+        format!("{scheme}://{}:{}", self.params.host.to_lowercase(), self.params.port)
+    }
+}
+
+pub async fn connect(ctx: &Context) -> Result<Box<dyn RemoteClient>> {
+    let connecting = async {
+        Ok(match ctx.params.protocol {
+            Protocol::Sftp => Box::new(sftp::SftpClient::connect(ctx).await?) as Box<dyn RemoteClient>,
+            _ => Box::new(ftp::FtpClient::connect(ctx).await?),
+        })
+    };
+    // Margen para la negociación y el inicio de sesión, además de la conexión TCP.
+    tokio::time::timeout(CONNECT_TIMEOUT * 3, connecting)
+        .await
+        .unwrap_or_else(|_| {
+            Err(AppError::lost(format!("{} no termina de responder.", ctx.params.host)))
+        })
+}
+
+/// Abre la conexión TCP probando todas las direcciones del servidor.
+async fn open_tcp(ctx: &Context) -> Result<TcpStream> {
+    let ConnectParams { host, port, .. } = &ctx.params;
+    let addresses: Vec<_> = tokio::net::lookup_host((host.as_str(), *port))
+        .await
+        .map_err(|_| AppError::lost(format!("No se encuentra el servidor {host}. Revisa el nombre.")))?
+        .collect();
+    let mut last = format!("No se encuentra el servidor {host}.");
+    for address in addresses {
+        ctx.log(format!("Conectando con {address}"));
+        match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(address)).await {
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                last = format!("{host} rechaza la conexión en el puerto {port}. Revisa el puerto y el protocolo.");
+            }
+            Ok(Err(e)) => last = format!("No se puede conectar con {host}: {e}"),
+            Err(_) => last = format!("{host} no responde en el puerto {port}."),
+        }
+    }
+    Err(AppError::lost(last))
+}
+
+/// Un fallo de copia puede venir del disco o de la red, y se tratan distinto.
+enum CopyError {
+    Read(std::io::Error),
+    Write(std::io::Error),
+}
+
+async fn copy<R, W>(from: &mut R, to: &mut W, progress: Progress<'_>) -> std::result::Result<u64, CopyError>
+where
+    R: AsyncRead + Unpin + ?Sized,
+    W: AsyncWrite + Unpin + ?Sized,
+{
+    let stalled = || std::io::Error::from(std::io::ErrorKind::TimedOut);
+    let mut buffer = vec![0u8; 256 * 1024];
+    let mut total = 0;
+    loop {
+        let read = tokio::time::timeout(STALL_TIMEOUT, from.read(&mut buffer))
+            .await
+            .unwrap_or_else(|_| Err(stalled()))
+            .map_err(CopyError::Read)?;
+        if read == 0 {
+            return Ok(total);
+        }
+        tokio::time::timeout(STALL_TIMEOUT, to.write_all(&buffer[..read]))
+            .await
+            .unwrap_or_else(|_| Err(stalled()))
+            .map_err(CopyError::Write)?;
+        total += read as u64;
+        progress(read as u64);
+    }
+}
+
+fn network_error(error: std::io::Error) -> AppError {
+    match error.kind() {
+        std::io::ErrorKind::TimedOut => AppError::lost("El servidor ha dejado de responder."),
+        // Así llegan los rechazos de SFTP a mitad de archivo, como un disco lleno.
+        std::io::ErrorKind::Other => {
+            AppError::other(format!("El servidor ha interrumpido la transferencia: {error}"))
+        }
+        _ => AppError::lost(format!("Se ha perdido la conexión: {error}")),
+    }
+}
+
+fn download_error(local: &Path, error: CopyError) -> AppError {
+    match error {
+        CopyError::Read(e) => network_error(e),
+        CopyError::Write(e) => local_error(local, e),
+    }
+}
+
+fn upload_error(local: &Path, error: CopyError) -> AppError {
+    match error {
+        CopyError::Read(e) => local_error(local, e),
+        CopyError::Write(e) => network_error(e),
+    }
+}
+
+fn millis(time: std::time::SystemTime) -> Option<i64> {
+    time.duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_millis() as i64)
+        .filter(|ms| *ms > 0)
+}
+
+/// Une una carpeta remota y un nombre.
+pub fn join(dir: &str, name: &str) -> String {
+    if dir.ends_with('/') {
+        format!("{dir}{name}")
+    } else {
+        format!("{dir}/{name}")
+    }
+}

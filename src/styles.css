@@ -1,0 +1,141 @@
+/* Cada lado tiene su color: ámbar para este equipo, azul para el servidor. Una transferencia
+   lleva el color del lado al que va, y su barra avanza en la dirección en la que viaja. */
+:root {
+  color-scheme: light dark;
+  --ground: light-dark(#e9eef2, #17212b);
+  --surface: light-dark(#ffffff, #1f2c38);
+  --raised: light-dark(#f4f7f9, #273745);
+  --line: light-dark(#cbd5dd, #384a5a);
+  --text: light-dark(#17293a, #e6edf3);
+  --muted: light-dark(#566878, #9db0c0);
+  --local: light-dark(#a86400, #f2b040);
+  --local-soft: light-dark(#fdf0d9, #4a3a1c);
+  --remote: light-dark(#0f62b5, #5fb2ff);
+  --remote-soft: light-dark(#dcecfd, #1d4165);
+  --danger: light-dark(#b3261e, #ff9a90);
+  --danger-soft: light-dark(#fce8e6, #4b2623);
+  --on-color: light-dark(#ffffff, #10202e);
+  font: 13px/1.4 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  color: var(--text);
+  background: var(--ground);
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; user-select: none; cursor: default; }
+h2, p, ul, dl, dd { margin: 0; }
+button, input, select { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--remote); outline-offset: 1px; }
+
+button, input, select {
+  height: 30px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--surface);
+  padding: 0 10px;
+}
+button:hover:not(:disabled) { background: var(--raised); }
+button:disabled, input:disabled { opacity: 0.5; }
+button.primary { background: var(--remote); border-color: var(--remote); color: var(--on-color); font-weight: 600; }
+button.danger { background: var(--danger); border-color: var(--danger); color: var(--on-color); font-weight: 600; }
+button.primary:hover:not(:disabled), button.danger:hover:not(:disabled) { filter: brightness(1.08); }
+button.primary:hover:not(:disabled) { background: var(--remote); }
+button.danger:hover:not(:disabled) { background: var(--danger); }
+button.tool { width: 30px; padding: 0; display: grid; place-items: center; border-color: transparent; background: none; }
+button.tool:hover:not(:disabled) { background: var(--raised); }
+button.link { border: 0; background: none; height: auto; padding: 0; text-decoration: underline; }
+
+.icon { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.3; stroke-linejoin: round; stroke-linecap: round; }
+
+.app { height: 100vh; display: grid; grid-template-rows: auto minmax(0, 1fr) 168px; gap: 10px; padding: 12px; }
+
+/* Conexión */
+.connect { display: flex; align-items: flex-end; gap: 8px; }
+.connect label { display: grid; gap: 3px; color: var(--muted); font-size: 12px; min-width: 0; }
+.connect label.grow { flex: 1; }
+.connect input, .connect select { color: var(--text); font-size: 13px; width: 100%; user-select: text; }
+.connect .port { width: 76px; }
+.connected { align-items: center; min-height: 30px; }
+.connected strong { flex: 1; font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.safety { display: flex; align-items: center; gap: 5px; color: var(--remote); }
+.safety.unsafe { color: var(--danger); }
+.notice { margin-top: 8px; padding: 6px 10px; border-radius: 4px; user-select: text; }
+.notice.warn { background: var(--local-soft); }
+.notice.error { background: var(--danger-soft); color: var(--danger); }
+
+/* Paneles */
+.panes { display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr) minmax(0, 1fr); gap: 10px; min-height: 0; }
+.pane { --side: var(--local); --side-soft: var(--local-soft); display: flex; flex-direction: column; min-width: 0; background: var(--surface); border-top: 3px solid var(--side); }
+.pane.remote { --side: var(--remote); --side-soft: var(--remote-soft); }
+.pane.drop-target { box-shadow: inset 0 0 0 2px var(--side); }
+.pane-head { display: flex; align-items: center; justify-content: space-between; padding: 8px 10px 4px 12px; }
+.pane-head h2 { font-size: 15px; font-weight: 600; color: var(--side); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pane-head .send { font-weight: 600; min-width: 72px; }
+/* El botón lleva el color del destino, igual que la barra de progreso. */
+.local .send:not(:disabled) { background: var(--remote); border-color: var(--remote); color: var(--on-color); }
+.remote .send:not(:disabled) { background: var(--local); border-color: var(--local); color: var(--on-color); }
+.path { display: flex; gap: 4px; padding: 4px 8px 8px 12px; }
+.path form { flex: 1; min-width: 0; }
+.path input { width: 100%; user-select: text; }
+
+.columns, .row { display: grid; grid-template-columns: minmax(0, 1fr) 84px 118px; align-items: center; gap: 8px; padding: 0 12px; }
+.remote .columns, .remote .row { grid-template-columns: minmax(0, 1fr) 84px 118px 76px; }
+.columns { border-bottom: 1px solid var(--line); color: var(--muted); height: 26px; padding-right: 24px; font-size: 12px; }
+.columns button { border: 0; background: none; height: 24px; padding: 0; text-align: left; }
+.columns .col-size, .row .col-size { text-align: right; }
+.rows { flex: 1; overflow: auto; min-height: 0; scrollbar-gutter: stable; }
+.rows:focus-visible { outline-offset: -2px; }
+.row { position: absolute; inset: 0 0 auto; font-variant-numeric: tabular-nums; }
+.row:hover { background: var(--raised); }
+.row[aria-selected="true"] { background: var(--side-soft); }
+.rows:focus-visible .row.cursor { box-shadow: inset 0 0 0 1px var(--side); }
+.row.drop-target { box-shadow: inset 0 0 0 2px var(--side); }
+.row.dim { color: var(--muted); }
+.row > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row .col-size, .row .col-modified, .row .col-permissions { color: var(--muted); font-size: 12px; }
+.row .col-name { display: flex; align-items: center; gap: 7px; }
+.row .col-name > span { overflow: hidden; text-overflow: ellipsis; }
+.row .col-name em { color: var(--muted); font-size: 11px; font-style: normal; }
+.row .icon { color: var(--muted); }
+.row .icon-folder { color: var(--side); fill: var(--side-soft); }
+.empty { display: grid; justify-items: center; gap: 12px; padding: 48px 24px; color: var(--muted); text-align: center; user-select: text; }
+.pane footer { height: 26px; padding: 4px 12px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; }
+
+.ghost { position: fixed; z-index: 10; pointer-events: none; max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 4px 10px; border-radius: 4px; color: var(--on-color); background: var(--remote); }
+.ghost.remote { background: var(--local); }
+
+/* Actividad */
+.activity { display: flex; flex-direction: column; min-height: 0; background: var(--surface); }
+.tabs { display: flex; gap: 4px; padding: 0 12px; border-bottom: 1px solid var(--line); }
+.tabs button { border: 0; border-radius: 0; background: none; padding: 0 8px; color: var(--muted); }
+.tabs button[aria-pressed="true"] { color: var(--text); font-weight: 600; box-shadow: inset 0 -2px var(--text); }
+.tabs .clear { margin-left: auto; }
+.jobs, .log { flex: 1; overflow: auto; padding: 6px 12px; }
+.log { user-select: text; font-variant-numeric: tabular-nums; }
+.hint { color: var(--muted); padding: 10px 0; }
+.job { --to: var(--remote); padding: 5px 0 7px; }
+.job.download { --to: var(--local); }
+.job.failed { --to: var(--danger); }
+.job-line { display: flex; align-items: center; gap: 10px; min-height: 24px; }
+.job-line strong { max-width: 34%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.job-status { flex: 1; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.job.failed .job-status { color: var(--danger); }
+.job .tool { width: 24px; height: 24px; }
+.job ul { padding: 6px 0 0 18px; user-select: text; }
+.track { height: 4px; background: var(--ground); }
+.track div { height: 100%; background: var(--to); transform-origin: left; transition: transform 0.15s linear; }
+.job.download .track div { transform-origin: right; }
+
+/* Diálogos */
+dialog { width: 460px; max-width: calc(100vw - 48px); padding: 20px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--text); }
+dialog::backdrop { background: rgb(10 25 38 / 0.45); }
+dialog h2 { font-size: 17px; margin-bottom: 10px; }
+dialog p, dialog dl, dialog ul { margin-bottom: 12px; }
+dialog ul { padding-left: 18px; overflow-wrap: anywhere; }
+dialog dt { color: var(--muted); font-size: 12px; }
+dialog dd { font-family: "Cascadia Mono", Consolas, monospace; overflow-wrap: anywhere; user-select: text; margin-bottom: 8px; }
+dialog label { display: grid; gap: 4px; }
+.actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .track div { transition: none; }
+}
