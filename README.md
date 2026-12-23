@@ -11,7 +11,7 @@ Cliente de escritorio para Windows con FTP, FTPS (explícito e implícito) y SFT
 - Varios archivos a la vez, límite de velocidad, historial y aviso de Windows al terminar una transferencia larga.
 - Conexión a través de un proxy SOCKS5 o HTTP.
 - Renombrar, borrar y cambiar permisos, también de carpetas enteras.
-- Comparar las dos carpetas abiertas y sincronizarlas, con vista previa de cada cambio o de forma programada.
+- Comparar las dos carpetas abiertas y sincronizarlas, con vista previa de cada cambio o de forma programada, también con el programa cerrado.
 - Editar archivos del servidor con el Bloc de notas o el editor que se elija.
 - Árbol de carpetas, filtro por nombre y búsqueda en subcarpetas en los dos paneles.
 - Arrastrar entre paneles, desde el Explorador y hacia él, o copiar y pegar con el teclado.
@@ -62,8 +62,11 @@ sustituye el programa. Para publicar una:
   para navegar. Si el servidor admite menos, usa las que deje.
 - **Cola.** Lo que no ha terminado se guarda en pausa. Los borrados pendientes de una sincronización no
   se guardan, porque días después puede que ya no sobren: hay que volver a sincronizar.
-- **Sincronizaciones programadas.** Solo se hacen con el programa abierto; las que se hayan pasado se
-  hacen al abrirlo. No reemplazan nada que sea más reciente en el destino, y no borran si el origen está
+- **Sincronizaciones programadas.** Con el programa abierto las hace él. Con el programa cerrado, el
+  Programador de tareas de Windows abre `cliente-ftp.exe --programadas`, que las hace sin ventana y se
+  cierra. El encargo se llama «Cliente FTP - » más el nombre del usuario, no necesita permisos de
+  administrador, se actualiza al abrir el programa y al cambiar las tareas, y desaparece si no queda
+  ninguna activa. Hace falta tener la sesión iniciada, aunque esté bloqueada. No reemplazan nada que sea más reciente en el destino, y no borran si el origen está
   vacío.
 - **Solo lectura.** Lo impide el motor, no solo la interfaz: ninguna orden de escritura llega al servidor.
 - **Lista común.** Está en `sitios-comunes.json`, en la carpeta elegida, con una copia en cada equipo por

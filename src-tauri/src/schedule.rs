@@ -1,7 +1,13 @@
-//! Sincronizaciones programadas. Se hacen mientras el programa está abierto; si estaba cerrado a su
-//! hora, se hacen al volver a abrirlo.
+//! Sincronizaciones programadas: cuándo tocan y cómo fueron. Las hace la ventana si está abierta y, si
+//! no, el Programador de tareas de Windows abre el programa sin ella (véase background.rs).
 
-use std::{collections::HashSet, path::PathBuf, sync::Mutex};
+use std::{
+    collections::HashSet,
+    fs::{File, TryLockError},
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::Duration,
+};
 
 use jiff::{civil, tz::TimeZone, Timestamp, ToSpan, ZonedDateTime};
 use serde::{Deserialize, Serialize};
@@ -58,7 +64,7 @@ pub struct TaskView {
     pub running: bool,
 }
 
-fn parse_time(text: &str) -> Option<civil::Time> {
+pub fn parse_time(text: &str) -> Option<civil::Time> {
     let (hour, minute) = text.split_once(':')?;
     civil::Time::new(hour.parse().ok()?, minute.parse().ok()?, 0, 0).ok()
 }
@@ -76,7 +82,7 @@ impl When {
     }
 
     /// Primera vez que toca después de `since`.
-    fn after(&self, since: Timestamp, zone: &TimeZone) -> Option<Timestamp> {
+    pub fn after(&self, since: Timestamp, zone: &TimeZone) -> Option<Timestamp> {
         match self {
             Self::Every { minutes } => since.checked_add(i64::from(*minutes).minutes()).ok(),
             Self::Daily { time, days } => {
@@ -90,10 +96,22 @@ impl When {
             }
         }
     }
+
+    /// Desde cuándo cuenta la próxima vez, tras hacerla en `now`. Las que van cada cierto tiempo no se
+    /// desplazan con lo que tarda cada una: Windows las lanza siempre a la misma distancia.
+    fn restart(&self, since: i64, now: i64) -> i64 {
+        match self {
+            Self::Every { minutes } => {
+                let step = i64::from(*minutes).max(1) * 60_000;
+                now - (now - since).rem_euclid(step)
+            }
+            Self::Daily { .. } => now,
+        }
+    }
 }
 
 impl Task {
-    fn next(&self, zone: &TimeZone) -> Option<Timestamp> {
+    pub fn next(&self, zone: &TimeZone) -> Option<Timestamp> {
         if !self.enabled {
             return None;
         }
@@ -126,23 +144,58 @@ pub fn choose(found: &Comparison, delete_extra: bool) -> (Vec<usize>, Option<Str
     (chosen.map(|(i, _)| i).collect(), (!notes.is_empty()).then(|| notes.join("; ")))
 }
 
+/// Quién hace las sincronizaciones: solo una copia del programa a la vez, con ventana o sin ella. Si se
+/// cierra de golpe, Windows libera el turno.
+pub struct Turn {
+    path: PathBuf,
+    held: Mutex<Option<File>>,
+}
+
+impl Turn {
+    pub fn new(data: &Path) -> Self {
+        Self { path: data.join("turno.lock"), held: Mutex::default() }
+    }
+
+    /// Lo toma si está libre. Falso si lo tiene otra copia del programa.
+    pub fn take(&self) -> bool {
+        let mut held = self.held.lock().unwrap();
+        if held.is_some() {
+            return true;
+        }
+        let dir = self.path.parent().map(std::fs::create_dir_all);
+        let file = File::options().create(true).truncate(false).write(true).open(&self.path);
+        let (Some(Ok(())), Ok(file)) = (dir, file) else { return true };
+        match file.try_lock() {
+            Err(TryLockError::WouldBlock) => false,
+            _ => {
+                *held = Some(file);
+                true
+            }
+        }
+    }
+}
+
+/// Las tareas están siempre en el archivo, porque las cambia también quien las hace sin ventana.
 pub struct Schedule {
     path: PathBuf,
-    all: Mutex<Vec<Task>>,
     running: Mutex<HashSet<String>>,
 }
 
 impl Schedule {
     pub fn open(path: PathBuf) -> Self {
-        let all = store::load(&path).unwrap_or_default();
-        Self { path, all: Mutex::new(all), running: Mutex::default() }
+        Self { path, running: Mutex::default() }
+    }
+
+    pub fn all(&self) -> Vec<Task> {
+        let _lock = store::lock(&self.path);
+        store::load(&self.path).unwrap_or_default()
     }
 
     pub fn list(&self) -> Vec<TaskView> {
         let zone = TimeZone::system();
         let running = self.running.lock().unwrap().clone();
-        let all = self.all.lock().unwrap().clone();
-        all.into_iter()
+        self.all()
+            .into_iter()
             .map(|task| TaskView {
                 next: task.next(&zone).map(|t| t.as_millisecond()),
                 running: running.contains(&task.id),
@@ -152,16 +205,14 @@ impl Schedule {
     }
 
     pub fn get(&self, id: &str) -> Option<Task> {
-        self.all.lock().unwrap().iter().find(|t| t.id == id).cloned()
+        self.all().into_iter().find(|t| t.id == id)
     }
 
     fn change(&self, change: impl FnOnce(&mut Vec<Task>)) -> Result<()> {
-        let mut all = self.all.lock().unwrap();
-        let mut next = all.clone();
-        change(&mut next);
-        store::save(&self.path, &next)?;
-        *all = next;
-        Ok(())
+        let _lock = store::lock(&self.path);
+        let mut all = store::load(&self.path).unwrap_or_default();
+        change(&mut all);
+        store::save(&self.path, &all)
     }
 
     pub fn save(&self, mut task: Task) -> Result<()> {
@@ -202,11 +253,19 @@ impl Schedule {
 
     fn due_at(&self, now: &ZonedDateTime) -> Vec<Task> {
         let running = self.running.lock().unwrap();
-        let all = self.all.lock().unwrap();
         let ready = |t: &&Task| {
             !running.contains(&t.id) && t.next(now.time_zone()).is_some_and(|at| at <= now.timestamp())
         };
-        all.iter().filter(ready).cloned().collect()
+        self.all().iter().filter(ready).cloned().collect()
+    }
+
+    /// Hay alguna, sin contar las de `except`, a la que le falta menos de `ahead`.
+    pub fn soon(&self, ahead: Duration, except: &HashSet<String>) -> bool {
+        let limit = Timestamp::now().as_millisecond() + ahead.as_millis() as i64;
+        let zone = TimeZone::system();
+        let all = self.all();
+        let mut waiting = all.iter().filter(|t| !except.contains(&t.id));
+        waiting.any(|t| t.next(&zone).is_some_and(|at| at.as_millisecond() <= limit))
     }
 
     /// Falso si ya estaba en marcha.
@@ -222,7 +281,7 @@ impl Schedule {
         };
         let _ = self.change(|all| {
             if let Some(task) = all.iter_mut().find(|t| t.id == id) {
-                task.since = now;
+                task.since = task.when.restart(task.since, now);
                 task.last = Some(Last { time: now, ok, text });
             }
         });
@@ -254,6 +313,27 @@ mod tests {
     }
 
     #[test]
+    fn repeats_without_drifting() {
+        let minute = 60_000;
+        let every = When::Every { minutes: 60 };
+        // Tocaba a los 60 y ha acabado a los 63: la siguiente es a los 120.
+        assert_eq!(every.restart(0, 63 * minute), 60 * minute);
+        // Hacerla a mano antes de hora no cambia la próxima.
+        assert_eq!(every.restart(0, 20 * minute), 0);
+        assert_eq!(every.restart(0, 200 * minute), 180 * minute);
+        assert_eq!(When::Daily { time: "20:00".into(), days: vec![1] }.restart(0, 5), 5);
+    }
+
+    #[test]
+    fn only_one_copy_has_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let (window, background) = (Turn::new(dir.path()), Turn::new(dir.path()));
+        assert!(window.take() && window.take() && !background.take());
+        drop(window);
+        assert!(background.take());
+    }
+
+    #[test]
     fn runs_once_what_was_missed() {
         let dir = tempfile::tempdir().unwrap();
         let schedule = Schedule::open(dir.path().join("programadas.json"));
@@ -281,5 +361,8 @@ mod tests {
         assert!(schedule.due().is_empty());
         let again = Schedule::open(dir.path().join("programadas.json"));
         assert!(again.list()[0].task.last.as_ref().unwrap().ok);
+        // Lo que cambia una copia del programa lo ve la otra.
+        again.delete(&due[0].id).unwrap();
+        assert!(schedule.list().is_empty());
     }
 }

@@ -1,7 +1,7 @@
 import { open } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useState, type FormEvent } from "react";
-import { api, errorText, type Site, type SyncMode, type Task } from "./api";
+import { api, errorText, type Schedule, type Site, type SyncMode, type Task } from "./api";
 import { Modal } from "./Dialogs";
 import { when } from "./format";
 import { SYNC_MODES } from "./SyncDialog";
@@ -45,16 +45,17 @@ interface Props {
 }
 
 export function ScheduleDialog({ draft, onClose }: Props) {
-  const [tasks, setTasks] = useState<Task[] | null>(null);
+  const [schedule, setSchedule] = useState<Schedule | null>(null);
+  const tasks = schedule?.tasks;
   const [sites, setSites] = useState<Site[]>([]);
   const [editing, setEditing] = useState<Task | null>(draft);
   const [removing, setRemoving] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    void api.listSchedule().then(setTasks);
+    void api.listSchedule().then(setSchedule);
     void api.listSites().then(setSites);
-    const stop = listen<Task[]>("schedule", ({ payload }) => setTasks(payload));
+    const stop = listen<Schedule>("schedule", ({ payload }) => setSchedule(payload));
     return () => void stop.then((f) => f());
   }, []);
 
@@ -62,7 +63,7 @@ export function ScheduleDialog({ draft, onClose }: Props) {
     setError(null);
     try {
       await action();
-      setTasks(await api.listSchedule());
+      setSchedule(await api.listSchedule());
       return true;
     } catch (e) {
       setError(errorText(e));
@@ -95,10 +96,34 @@ export function ScheduleDialog({ draft, onClose }: Props) {
   }
   return (
     <Modal title="Sincronizaciones programadas" wide onClose={onClose}>
+      <label className="check">
+        <input
+          type="checkbox"
+          disabled={!schedule}
+          checked={schedule?.background ?? true}
+          onChange={(e) => {
+            const on = e.target.checked;
+            void attempt(() => api.setBackground(on));
+          }}
+        />
+        Hacerlas también con el programa cerrado
+      </label>
       <p className="hint">
-        Se hacen solas mientras el programa está abierto. Si a su hora estaba cerrado, se hacen al
-        abrirlo.
+        {schedule?.background === false
+          ? "Solo se hacen con el programa abierto. Si a su hora estaba cerrado, se hacen al abrirlo."
+          : "Windows las hace a su hora, sin abrir ninguna ventana. El equipo tiene que estar encendido y con tu sesión iniciada, aunque esté bloqueada."}
       </p>
+      {schedule?.background && schedule.problem && (
+        <p className="notice warn" role="alert">
+          Con el programa cerrado no se van a hacer. {schedule.problem}
+        </p>
+      )}
+      {schedule?.elsewhere && (
+        <p className="notice warn">
+          Otra copia del programa, quizá sin ventana, está haciendo las sincronizaciones. Aquí verás el
+          resultado cuando termine.
+        </p>
+      )}
       <div className="tasks">
         {tasks?.length === 0 && <p>Todavía no hay ninguna.</p>}
         {tasks?.map((task) => (
@@ -140,7 +165,7 @@ export function ScheduleDialog({ draft, onClose }: Props) {
               <>
                 <button
                   type="button"
-                  disabled={task.running}
+                  disabled={task.running || schedule?.elsewhere}
                   onClick={() => void attempt(() => api.runSchedule(task.id))}
                 >
                   Hacer ahora
@@ -156,7 +181,7 @@ export function ScheduleDialog({ draft, onClose }: Props) {
           </article>
         ))}
       </div>
-      {sites.length === 0 && tasks !== null && (
+      {sites.length === 0 && tasks && (
         <p className="notice warn">Para programar una sincronización hace falta un sitio guardado.</p>
       )}
       {problem}

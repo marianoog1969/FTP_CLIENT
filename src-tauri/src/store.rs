@@ -1,10 +1,19 @@
 //! Pequeños archivos JSON en la carpeta de datos de la aplicación.
 
-use std::path::Path;
+use std::{fs::File, path::Path};
 
 use serde::{de::DeserializeOwned, Serialize};
 
 use crate::error::{local_error, AppError, Result};
+
+/// Reserva `path` frente a otras copias del programa mientras se conserve lo que devuelve. Hace falta para
+/// los archivos que cambian a la vez la ventana y las sincronizaciones hechas con ella cerrada.
+pub fn lock(path: &Path) -> Option<File> {
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    let file = File::options().create(true).truncate(false).write(true).open(path.with_extension("lock")).ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
 
 /// `None` si el archivo no existe todavía o no se entiende.
 pub fn load<T: DeserializeOwned>(path: &Path) -> Option<T> {

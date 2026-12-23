@@ -23,6 +23,8 @@ pub struct Settings {
     pub download_limit: u64,
     /// Avisa con un mensaje de Windows cuando acaba una transferencia larga.
     pub notify_finished: bool,
+    /// Hace las sincronizaciones programadas también con el programa cerrado.
+    pub background: bool,
     /// Carpeta, normalmente de red, con la lista de sitios común.
     pub shared_dir: Option<PathBuf>,
     pub proxy: Option<ProxySettings>,
@@ -51,6 +53,7 @@ impl Default for Settings {
             upload_limit: 0,
             download_limit: 0,
             notify_finished: true,
+            background: true,
             shared_dir: None,
             proxy: None,
         }
