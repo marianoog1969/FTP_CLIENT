@@ -27,10 +27,21 @@ interface Props {
 export function Activity(props: Props) {
   const { drafts, jobs, edits, log } = props;
   const [tab, setTab] = useState<"jobs" | "edits" | "log">("jobs");
+  const [expanded, setExpanded] = useState(false);
   const end = useRef<HTMLDivElement>(null);
+  // Plegado no estorba mientras no hay nada; se abre solo con la primera transferencia o edición.
+  const total = jobs.length + drafts.length + edits.length;
+  const before = useRef(0);
+  useEffect(() => {
+    if (total > before.current && before.current === 0) {
+      setExpanded(true);
+      setTab(edits.length > 0 ? "edits" : "jobs");
+    }
+    before.current = total;
+  }, [total, edits.length]);
   useEffect(() => {
     if (tab === "log") end.current?.scrollIntoView({ block: "end" });
-  }, [tab, log]);
+  }, [tab, log, expanded]);
 
   const active = jobs.filter((j) => j.state === "running" || j.state === "waiting");
   const paused = jobs.filter((j) => j.state === "paused");
@@ -47,14 +58,21 @@ export function Activity(props: Props) {
   };
 
   const tabButton = (key: typeof tab, label: string, amount: number) => (
-    <button type="button" aria-pressed={tab === key} onClick={() => setTab(key)}>
+    <button
+      type="button"
+      aria-pressed={expanded && tab === key}
+      onClick={() => {
+        setTab(key);
+        setExpanded(true);
+      }}
+    >
       {label}
       {amount > 0 && ` (${amount})`}
     </button>
   );
 
   return (
-    <section className="activity" aria-label="Actividad">
+    <section className={`activity${expanded ? "" : " folded"}`} aria-label="Actividad">
       <div className="tabs">
         {tabButton("jobs", "Transferencias", active.length + paused.length)}
         {tabButton("edits", "Edición", edits.length)}
@@ -75,9 +93,13 @@ export function Activity(props: Props) {
             Quitar las terminadas
           </button>
         )}
-        {tab === "edits" && (
+        {expanded && tab === "edits" && (
           <>
-            <button type="button" title={props.editor || "notepad.exe"} onClick={() => void pickEditor()}>
+            <button
+              type="button"
+              title={props.editor || "notepad.exe"}
+              onClick={() => void pickEditor()}
+            >
               Editor: {props.editor.split(/[\\/]/).pop() || "Bloc de notas"}. Cambiar…
             </button>
             {props.editor && (
@@ -87,8 +109,18 @@ export function Activity(props: Props) {
             )}
           </>
         )}
+        <button
+          type="button"
+          className={`tool fold${expanded ? " open" : ""}`}
+          title={expanded ? "Plegar" : "Desplegar"}
+          aria-label={expanded ? "Plegar la actividad" : "Desplegar la actividad"}
+          aria-expanded={expanded}
+          onClick={() => setExpanded(!expanded)}
+        >
+          <Icon name="expand" />
+        </button>
       </div>
-      {tab === "jobs" && (
+      {expanded && tab === "jobs" && (
         <div className="jobs">
           {jobs.length + drafts.length === 0 && (
             <p className="hint">
@@ -110,7 +142,7 @@ export function Activity(props: Props) {
           ))}
         </div>
       )}
-      {tab === "edits" && (
+      {expanded && tab === "edits" && (
         <div className="jobs">
           {edits.length === 0 && (
             <p className="hint">
@@ -122,7 +154,11 @@ export function Activity(props: Props) {
             <div key={edit.id} className="edit">
               <strong title={`${edit.host}:${edit.dir}`}>{edit.name}</strong>
               <span className="job-status">
-                {edit.uploading ? "Subiendo…" : edit.changed ? "Hay cambios sin subir" : "Sin cambios"}
+                {edit.uploading
+                  ? "Subiendo…"
+                  : edit.changed
+                    ? "Hay cambios sin subir"
+                    : "Sin cambios"}
                 {`, ${edit.host}`}
               </span>
               {edit.changed && !edit.uploading && (
@@ -130,14 +166,18 @@ export function Activity(props: Props) {
                   Subir cambios
                 </button>
               )}
-              <button type="button" disabled={edit.uploading} onClick={() => props.onCloseEdit(edit)}>
+              <button
+                type="button"
+                disabled={edit.uploading}
+                onClick={() => props.onCloseEdit(edit)}
+              >
                 Dejar de editar
               </button>
             </div>
           ))}
         </div>
       )}
-      {tab === "log" && (
+      {expanded && tab === "log" && (
         <div className="log">
           {log.map((line, i) => (
             <div key={i}>{line}</div>
@@ -152,7 +192,8 @@ export function Activity(props: Props) {
 function JobRow({ job }: { job: Job }) {
   const [open, setOpen] = useState(false);
   const { problems, progress: p } = job;
-  const failed = job.error !== null || job.failed > 0 || (job.state === "done" && problems.length > 0);
+  const failed =
+    job.error !== null || job.failed > 0 || (job.state === "done" && problems.length > 0);
   // Los archivos vacíos no tienen bytes que contar.
   const ratio =
     job.state === "done" && !failed
@@ -164,7 +205,13 @@ function JobRow({ job }: { job: Job }) {
           : p.filesDone / Math.max(1, p.filesTotal);
 
   const tool = (icon: "pause" | "play" | "close", title: string, run: () => void) => (
-    <button type="button" className="tool" title={title} aria-label={`${title}: ${job.label}`} onClick={run}>
+    <button
+      type="button"
+      className="tool"
+      title={title}
+      aria-label={`${title}: ${job.label}`}
+      onClick={run}
+    >
       <Icon name={icon} />
     </button>
   );
@@ -175,7 +222,12 @@ function JobRow({ job }: { job: Job }) {
         <strong title={`${job.host}, ${job.target}`}>{job.label}</strong>
         <span className="job-status">{status(job)}</span>
         {problems.length > 0 && (
-          <button type="button" className="link" aria-expanded={open} onClick={() => setOpen(!open)}>
+          <button
+            type="button"
+            className="link"
+            aria-expanded={open}
+            onClick={() => setOpen(!open)}
+          >
             {open ? "Ocultar" : "Ver"} {count(problems.length, "problema", "problemas")}
           </button>
         )}
@@ -223,7 +275,11 @@ function status(job: Job): string {
     case "cancelled":
     case "done": {
       const parts = [
-        count(job.copied, `archivo ${upload ? "subido" : "bajado"}`, `archivos ${upload ? "subidos" : "bajados"}`),
+        count(
+          job.copied,
+          `archivo ${upload ? "subido" : "bajado"}`,
+          `archivos ${upload ? "subidos" : "bajados"}`,
+        ),
       ];
       if (job.failed > 0) parts.push(count(job.failed, "fallido", "fallidos"));
       if (job.skipped > 0) parts.push(count(job.skipped, "omitido", "omitidos"));
@@ -233,7 +289,8 @@ function status(job: Job): string {
   if (!p) return upload ? "Subiendo…" : "Bajando…";
   if (p.notice) return p.notice;
   const parts = [`${upload ? "Subiendo" : "Bajando"} ${p.current}`, size];
-  if (p.filesTotal > 1) parts.push(`${p.filesDone} de ${count(p.filesTotal, "archivo", "archivos")}`);
+  if (p.filesTotal > 1)
+    parts.push(`${p.filesDone} de ${count(p.filesTotal, "archivo", "archivos")}`);
   if (p.speed) {
     parts.push(`${bytes(p.speed)}/s`, `quedan ${duration((p.bytesTotal - p.bytesDone) / p.speed)}`);
   }

@@ -18,7 +18,6 @@ import {
   type TransferRequest,
   type Untrusted,
 } from "./api";
-import { ConnectBar, type Server } from "./ConnectBar";
 import {
   ConfirmDialog,
   ConflictDialog,
@@ -35,6 +34,8 @@ import { FolderTree } from "./FolderTree";
 import { count } from "./format";
 import { Icon } from "./Icon";
 import { childPath, other, remoteParent, type Side } from "./paths";
+import { PROTOCOLS, type Server } from "./protocols";
+import { StartPage } from "./StartPage";
 import { SyncDialog } from "./SyncDialog";
 
 interface PaneState extends Listing {
@@ -59,19 +60,15 @@ type Dialog =
 export interface TabInfo {
   server: Server | null;
   busy: boolean;
-  folders: { local: string; remote: string };
 }
 
 interface Props {
   tab: number;
   visible: boolean;
-  /** Sitio con el que conectar. `turn` cambia con cada petición. */
-  start: { site: Site; turn: number } | null;
   editor: string;
   onInfo: (tab: number, info: TabInfo) => void;
   onLog: (tab: number, line: string) => void;
   onDraft: (key: number, draft: Draft | null) => void;
-  onSites: (draft: ConnectParams | null) => void;
 }
 
 const EMPTY: PaneState = { path: "", entries: [], loading: false, busy: null, error: null };
@@ -80,7 +77,7 @@ const TREE = "ancho-arbol";
 export const REMOTE_CHANGED = "servidor-cambiado";
 let nextDraft = 1;
 
-export function Workspace({ tab, visible, start, editor, onInfo, onLog, onDraft, onSites }: Props) {
+export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft }: Props) {
   const [panes, setPanes] = useState<Record<Side, PaneState>>({ local: EMPTY, remote: EMPTY });
   const [selection, setSelection] = useState<Record<Side, string[]>>({ local: [], remote: [] });
   const [drives, setDrives] = useState<string[]>([]);
@@ -163,11 +160,9 @@ export function Workspace({ tab, visible, start, editor, onInfo, onLog, onDraft,
     };
   }, [tab]);
 
-  const localPath = panes.local.path;
-  const remotePath = panes.remote.path;
   useEffect(() => {
-    onInfo(tab, { server, busy: connecting, folders: { local: localPath, remote: remotePath } });
-  }, [tab, server, connecting, localPath, remotePath, onInfo]);
+    onInfo(tab, { server, busy: connecting });
+  }, [tab, server, connecting, onInfo]);
 
   // Cuando una transferencia acaba o se detiene, su carpeta de destino ha cambiado.
   useEffect(() => {
@@ -265,13 +260,6 @@ export function Workspace({ tab, visible, start, editor, onInfo, onLog, onDraft,
     },
     [enter, goTo, onLog, tab],
   );
-
-  const lastStart = useRef(0);
-  useEffect(() => {
-    if (!start || start.turn === lastStart.current) return;
-    lastStart.current = start.turn;
-    void connectSite(start.site);
-  }, [start, connectSite]);
 
   const disconnect = useCallback(async () => {
     visit.current.remote++;
@@ -429,13 +417,74 @@ export function Workspace({ tab, visible, start, editor, onInfo, onLog, onDraft,
     localStorage.setItem(TREE, String(width));
   };
 
+  const localHead = (
+    <>
+      <Icon name="computer" />
+      <h2>Este equipo</h2>
+      <span className="gap" />
+      <button
+        type="button"
+        className="tool"
+        title={tree > 0 ? "Ocultar el árbol de carpetas" : "Mostrar el árbol de carpetas"}
+        aria-label="Árbol de carpetas"
+        aria-pressed={tree > 0}
+        onClick={toggleTree}
+      >
+        <Icon name="tree" />
+      </button>
+    </>
+  );
+  const unsafe = server?.protocol === "ftp";
+  const remoteHead = server && (
+    <>
+      <Icon name="server" />
+      <h2 title={`${server.user}@${server.host}`}>{server.site ?? server.host}</h2>
+      <span
+        className={`safety${unsafe ? " unsafe" : ""}`}
+        title={unsafe ? "La contraseña y los archivos viajan sin cifrar" : "Conexión cifrada"}
+      >
+        <Icon name={unsafe ? "unlock" : "lock"} />
+        {PROTOCOLS[server.protocol].label}
+      </span>
+      <span className="account">
+        {server.user}@{server.host}
+      </span>
+      <button type="button" onClick={() => setDialog({ type: "sync" })}>
+        <Icon name="sync" />
+        Sincronizar
+      </button>
+      <button type="button" onClick={() => void disconnect()}>
+        Desconectar
+      </button>
+    </>
+  );
+
+  /** Los envíos salen del centro: la flecha y el color dicen hacia qué lado va la copia. */
+  const sendButton = (from: Side) => {
+    const names = selection[from];
+    const verb = from === "local" ? "Subir" : "Bajar";
+    return (
+      <button
+        type="button"
+        className={`send to-${other(from)}`}
+        disabled={names.length === 0}
+        title={names.length === 0 ? `Selecciona algo para ${verb.toLowerCase()}` : undefined}
+        onClick={() => void send(from, names)}
+      >
+        <Icon name={from === "local" ? "upload" : "download"} />
+        {verb}
+      </button>
+    );
+  };
+
   const pane = (side: Side) => (
     <FilePane
       side={side}
       {...panes[side]}
       title={side === "local" ? "Este equipo" : (server?.site ?? server?.host ?? "Servidor")}
       active={side === "local" || server !== null}
-      drives={side === "local" ? drives : []}
+      // El árbol ya enseña las unidades.
+      drives={side === "local" && tree === 0 ? drives : []}
       dropping={side === "remote" && dropping}
       selected={selection[side]}
       onSelect={(names) => select(side, names)}
@@ -452,20 +501,7 @@ export function Workspace({ tab, visible, start, editor, onInfo, onLog, onDraft,
       }
       onSend={(names, target) => void send(side, names, target)}
       canSend={server !== null}
-      tools={
-        side === "local" && (
-          <button
-            type="button"
-            className="tool"
-            title="Árbol de carpetas"
-            aria-label="Árbol de carpetas"
-            aria-pressed={tree > 0}
-            onClick={toggleTree}
-          >
-            <Icon name="tree" />
-          </button>
-        )
-      }
+      head={side === "local" ? localHead : remoteHead}
       aside={
         side === "local" &&
         tree > 0 && (
@@ -487,20 +523,24 @@ export function Workspace({ tab, visible, start, editor, onInfo, onLog, onDraft,
   const close = () => setDialog(null);
   return (
     <div className="workspace" hidden={!visible}>
-      <ConnectBar
-        server={server}
-        connecting={connecting}
-        error={connectError}
-        onConnect={(params) => void connect(params)}
-        onDisconnect={() => void disconnect()}
-        onSites={() => onSites(null)}
-        onSaveSite={onSites}
-        onSync={() => setDialog({ type: "sync" })}
-      />
-      <main className="panes">
-        {pane("local")}
-        {pane("remote")}
-      </main>
+      {server ? (
+        <main className="panes">
+          {pane("local")}
+          <div className="channel">
+            {sendButton("local")}
+            {sendButton("remote")}
+          </div>
+          {pane("remote")}
+        </main>
+      ) : (
+        <StartPage
+          visible={visible}
+          connecting={connecting}
+          error={connectError}
+          onSite={(site) => void connectSite(site)}
+          onConnect={(params) => void connect(params)}
+        />
+      )}
 
       {dialog?.type === "trust" && (
         <TrustDialog

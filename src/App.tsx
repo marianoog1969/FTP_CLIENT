@@ -2,20 +2,13 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Activity, type Draft } from "./Activity";
-import { api, errorText, isOpen, type ConnectParams, type Edit, type Job, type Site } from "./api";
+import { api, errorText, isOpen, type Edit, type Job } from "./api";
 import { ConfirmDialog, ProblemsDialog } from "./Dialogs";
 import { count } from "./format";
 import { Icon } from "./Icon";
-import { SiteManager } from "./SiteManager";
 import { REMOTE_CHANGED, Workspace, type TabInfo } from "./Workspace";
 
-interface Tab {
-  id: number;
-  start: { site: Site; turn: number } | null;
-}
-
 type Dialog =
-  | { type: "sites"; draft: ConnectParams | null }
   | { type: "overwriteEdit"; edit: Edit }
   | { type: "closeEdit"; edit: Edit }
   | { type: "closeTab"; tab: number; jobs: number }
@@ -24,10 +17,9 @@ type Dialog =
   | null;
 
 const EDITOR = "editor";
-let nextTurn = 1;
 
 export function App() {
-  const [tabs, setTabs] = useState<Tab[]>([{ id: 1, start: null }]);
+  const [tabs, setTabs] = useState<number[]>([1]);
   const [active, setActive] = useState(1);
   const [info, setInfo] = useState<Record<number, TabInfo>>({});
   const [jobs, setJobs] = useState<Job[]>([]);
@@ -92,19 +84,19 @@ export function App() {
     return () => void stop.then((f) => f());
   }, []);
 
-  const addTab = useCallback((site: Site | null) => {
+  const addTab = useCallback(() => {
     const id = nextTab.current++;
-    setTabs((all) => [...all, { id, start: site && { site, turn: nextTurn++ } }]);
+    setTabs((all) => [...all, id]);
     setActive(id);
   }, []);
 
   const closeTab = useCallback((id: number) => {
     const { tabs } = latest.current;
-    const at = tabs.findIndex((t) => t.id === id);
-    const rest = tabs.filter((t) => t.id !== id);
-    if (rest.length === 0) rest.push({ id: nextTab.current++, start: null });
+    const at = tabs.indexOf(id);
+    const rest = tabs.filter((t) => t !== id);
+    if (rest.length === 0) rest.push(nextTab.current++);
     setTabs(rest);
-    setActive((current) => (current === id ? rest[Math.min(at, rest.length - 1)]!.id : current));
+    setActive((current) => (current === id ? rest[Math.min(at, rest.length - 1)]! : current));
     setInfo(({ [id]: _, ...others }) => others);
     setDialog(null);
   }, []);
@@ -124,28 +116,17 @@ export function App() {
     const keys = (e: KeyboardEvent) => {
       if (!e.ctrlKey || e.altKey || document.querySelector("dialog[open]")) return;
       const { tabs } = latest.current;
-      if (e.key === "t") addTab(null);
+      if (e.key === "t") addTab();
       else if (e.key === "w") askCloseTab(active);
       else if (e.key === "Tab") {
-        const at = tabs.findIndex((t) => t.id === active);
-        setActive(tabs[(at + (e.shiftKey ? -1 : 1) + tabs.length) % tabs.length]!.id);
+        const at = tabs.indexOf(active);
+        setActive(tabs[(at + (e.shiftKey ? -1 : 1) + tabs.length) % tabs.length]!);
       } else return;
       e.preventDefault();
     };
     window.addEventListener("keydown", keys);
     return () => window.removeEventListener("keydown", keys);
   }, [active, addTab, askCloseTab]);
-
-  // Un sitio se abre en la pestaña actual si está libre, y si no, en otra.
-  const openSite = (site: Site) => {
-    setDialog(null);
-    const current = info[active];
-    if (current?.server || current?.busy) addTab(site);
-    else {
-      const start = { site, turn: nextTurn++ };
-      setTabs((all) => all.map((t) => (t.id === active ? { ...t, start } : t)));
-    }
-  };
 
   const uploadEdit = async (edit: Edit, force = false) => {
     setDialog(null);
@@ -178,13 +159,14 @@ export function App() {
   return (
     <div className="app" onContextMenu={(e) => !(e.target instanceof HTMLInputElement) && e.preventDefault()}>
       <nav className="session-tabs" aria-label="Conexiones">
-        {tabs.map(({ id }) => {
+        {tabs.map((id) => {
           const server = info[id]?.server;
-          const name = server ? (server.site ?? server.host) : info[id]?.busy ? "Conectando…" : "Sin conexión";
+          const name = server ? (server.site ?? server.host) : info[id]?.busy ? "Conectando…" : "Nueva conexión";
           return (
             <div key={id} className={`session-tab${id === active ? " active" : ""}`}>
               <button
                 type="button"
+                className="session-name"
                 aria-current={id === active ? "page" : undefined}
                 onClick={() => setActive(id)}
                 onAuxClick={(e) => e.button === 1 && askCloseTab(id)}
@@ -210,7 +192,7 @@ export function App() {
           className="tool"
           title="Pestaña nueva (Ctrl+T)"
           aria-label="Pestaña nueva"
-          onClick={() => addTab(null)}
+          onClick={addTab}
         >
           <Icon name="add" />
         </button>
@@ -235,17 +217,15 @@ export function App() {
             </button>
           </div>
         ))}
-        {tabs.map(({ id, start }) => (
+        {tabs.map((id) => (
           <Workspace
             key={id}
             tab={id}
             visible={id === active}
-            start={start}
             editor={editor}
             onInfo={updateInfo}
             onLog={addLog}
             onDraft={updateDraft}
-            onSites={(draft) => setDialog({ type: "sites", draft })}
           />
         ))}
       </div>
@@ -265,14 +245,6 @@ export function App() {
         onCloseEdit={closeEdit}
       />
 
-      {dialog?.type === "sites" && (
-        <SiteManager
-          draft={dialog.draft}
-          folders={info[active]?.folders ?? { local: "", remote: "" }}
-          onConnect={openSite}
-          onClose={close}
-        />
-      )}
       {dialog?.type === "overwriteEdit" && (
         <ConfirmDialog
           title={`${dialog.edit.name} ha cambiado en el servidor`}

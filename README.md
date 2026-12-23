@@ -3,7 +3,7 @@
 Cliente de escritorio para Windows con FTP, FTPS (explícito e implícito) y SFTP. Rust, Tauri 2 y React.
 
 - Varias conexiones a la vez, cada una en su pestaña.
-- Sitios guardados, con las contraseñas en el Administrador de credenciales de Windows.
+- Sitios guardados, a la vista al abrir el programa y en cada pestaña nueva, con las contraseñas en el Administrador de credenciales de Windows.
 - Cola de transferencias con pausa, reintentos automáticos y reanudación.
 - Renombrar, borrar y cambiar permisos, también de carpetas enteras.
 - Sincronizar carpetas, con vista previa de cada cambio.

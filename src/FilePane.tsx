@@ -12,8 +12,9 @@ import {
 } from "react";
 import type { Entry } from "./api";
 import { bytes, count, when } from "./format";
-import { Icon } from "./Icon";
+import { fileIcon, Icon } from "./Icon";
 import { Menu, type MenuItem } from "./Menu";
+import { PathBar } from "./PathBar";
 import { childPath, type Side } from "./paths";
 
 type SortKey = "name" | "size" | "modified";
@@ -45,13 +46,13 @@ interface Props {
   onPermissions?: (names: string[]) => void;
   /** Envía al otro lado; `target` es la carpeta de destino si no es la que está abierta. */
   onSend: (names: string[], target?: string) => void;
-  /** Botones propios de este panel. */
-  tools?: ReactNode;
+  /** Cabecera del panel. */
+  head: ReactNode;
   /** Va a la izquierda de la lista. */
   aside?: ReactNode;
 }
 
-const ROW = 28;
+const ROW = 30;
 const collator = new Intl.Collator("es", { numeric: true, sensitivity: "base" });
 
 function sorted(entries: Entry[], key: SortKey, descending: boolean): Entry[] {
@@ -71,7 +72,6 @@ export function FilePane(props: Props) {
     key: "name",
     descending: false,
   });
-  const [typedPath, setTypedPath] = useState(path);
   const [cursor, setCursor] = useState(0);
   const anchor = useRef(0);
   const [ghost, setGhost] = useState<{ x: number; y: number; names: string[] } | null>(null);
@@ -88,7 +88,6 @@ export function FilePane(props: Props) {
   });
 
   useEffect(() => {
-    setTypedPath(path);
     setCursor(0);
     anchor.current = 0;
     scroller.current?.scrollTo({ top: 0 });
@@ -252,19 +251,18 @@ export function FilePane(props: Props) {
       data-pane={side}
       aria-label={props.title}
     >
-      <div className="pane-head">
-        <h2>{props.title}</h2>
-        {props.tools}
+      <div className="pane-head">{props.head}</div>
+      <div className="path">
         <button
           type="button"
-          className="send"
-          disabled={!canSend || selected.length === 0}
-          onClick={() => onSend(selected)}
+          className="tool"
+          title="Subir un nivel"
+          aria-label="Subir un nivel"
+          disabled={!active}
+          onClick={props.onUp}
         >
-          {verb}
+          <Icon name="up" />
         </button>
-      </div>
-      <div className="path">
         {props.drives.length > 1 && (
           <select
             aria-label="Unidad"
@@ -277,31 +275,7 @@ export function FilePane(props: Props) {
             ))}
           </select>
         )}
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            props.onGo(typedPath.trim());
-          }}
-        >
-          <input
-            aria-label="Carpeta"
-            spellCheck={false}
-            disabled={!active}
-            value={typedPath}
-            onChange={(e) => setTypedPath(e.target.value)}
-            onBlur={() => setTypedPath(path)}
-          />
-        </form>
-        <button
-          type="button"
-          className="tool"
-          title="Subir un nivel"
-          aria-label="Subir un nivel"
-          disabled={!active}
-          onClick={props.onUp}
-        >
-          <Icon name="up" />
-        </button>
+        <PathBar path={path} disabled={!active} onGo={props.onGo} />
         <button
           type="button"
           className="tool"
@@ -355,11 +329,6 @@ export function FilePane(props: Props) {
                 </button>
               </div>
             )}
-            {!active && (
-              <div className="empty">
-                <p>Conecta con un servidor para ver aquí sus archivos.</p>
-              </div>
-            )}
             {active && !props.error && !props.loading && rows.length === 0 && (
               <div className="empty">
                 <p>Esta carpeta está vacía.</p>
@@ -385,7 +354,7 @@ export function FilePane(props: Props) {
                       onContextMenu={(e) => openMenu(e, index)}
                     >
                       <span className="col-name" title={entry.name}>
-                        <Icon name={folder ? "folder" : "file"} />
+                        <Icon name={folder ? "folder" : fileIcon(entry.name)} />
                         <span>{entry.name}</span>
                         {entry.isLink && <em>enlace</em>}
                       </span>
