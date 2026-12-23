@@ -1,6 +1,7 @@
 import { open } from "@tauri-apps/plugin-dialog";
 import { useEffect, useRef, useState } from "react";
 import { api, canRetry, isOpen, type Direction, type Edit, type Job } from "./api";
+import { History } from "./History";
 import { bytes, count, duration } from "./format";
 import { Icon } from "./Icon";
 
@@ -27,7 +28,7 @@ interface Props {
 
 export function Activity(props: Props) {
   const { drafts, jobs, edits, log } = props;
-  const [tab, setTab] = useState<"jobs" | "edits" | "log">("jobs");
+  const [tab, setTab] = useState<"jobs" | "edits" | "history" | "log">("jobs");
   const [expanded, setExpanded] = useState(false);
   const end = useRef<HTMLDivElement>(null);
   // Plegado no estorba mientras no hay nada; se abre solo con la primera transferencia o edición.
@@ -77,6 +78,7 @@ export function Activity(props: Props) {
       <div className="tabs">
         {tabButton("jobs", "Transferencias", active.length + paused.length)}
         {tabButton("edits", "Edición", edits.length)}
+        {tabButton("history", "Historial", 0)}
         {tabButton("log", "Registro", 0)}
         <span className="gap" />
         {tab === "jobs" && active.length > 0 && (
@@ -178,6 +180,7 @@ export function Activity(props: Props) {
           ))}
         </div>
       )}
+      {expanded && tab === "history" && <History />}
       {expanded && tab === "log" && (
         <div className="log">
           {log.map((line, i) => (

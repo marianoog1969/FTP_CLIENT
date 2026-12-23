@@ -1,6 +1,6 @@
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { useCallback, useEffect, useRef, useState, type PointerEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent } from "react";
 import type { Draft } from "./Activity";
 import {
   api,
@@ -9,15 +9,21 @@ import {
   isOpen,
   type ConnectParams,
   type Direction,
+  type Entry,
+  type Favorites,
   type Job,
   type Listing,
   type OnConflict,
   type Prepared,
   type Scope,
   type Site,
+  type Task,
   type TransferRequest,
   type Untrusted,
 } from "./api";
+import { copiedFiles, copyFiles } from "./clipboard";
+import { siteColor } from "./colors";
+import { compare, type Mark } from "./compare";
 import {
   ConfirmDialog,
   ConflictDialog,
@@ -34,7 +40,11 @@ import { FolderTree } from "./FolderTree";
 import { count } from "./format";
 import { Icon } from "./Icon";
 import { childPath, other, remoteParent, type Side } from "./paths";
+import { setTree, TREE_WIDTH, usePrefs } from "./prefs";
+import { PreviewDialog } from "./PreviewDialog";
+import { PropertiesDialog } from "./PropertiesDialog";
 import { PROTOCOLS, type Server } from "./protocols";
+import { SearchDialog } from "./SearchDialog";
 import { StartPage } from "./StartPage";
 import { SyncDialog } from "./SyncDialog";
 
@@ -54,6 +64,10 @@ type Dialog =
   | { type: "permissions"; names: string[] }
   | { type: "problems"; title: string; problems: string[] }
   | { type: "sync" }
+  | { type: "search"; side: Side }
+  | { type: "preview"; side: Side; name: string }
+  | { type: "properties"; side: Side; dir: string; entries: Entry[] }
+  | { type: "compress"; names: string[] }
   | null;
 
 /** Estado de una pestaña que interesa fuera de ella. */
@@ -69,15 +83,42 @@ interface Props {
   onInfo: (tab: number, info: TabInfo) => void;
   onLog: (tab: number, line: string) => void;
   onDraft: (key: number, draft: Draft | null) => void;
+  onSchedule: (draft: Partial<Task>) => void;
 }
 
-const EMPTY: PaneState = { path: "", entries: [], loading: false, busy: null, error: null };
-const TREE = "ancho-arbol";
+const EMPTY: PaneState = {
+  path: "",
+  entries: [],
+  exactTimes: false,
+  loading: false,
+  busy: null,
+  error: null,
+};
+const READ_ONLY = "Este sitio es de solo lectura.";
+const SIDES: Side[] = ["local", "remote"];
+/** Lo que dura a la vista un aviso breve. */
+const FLASH = 4000;
 /** Se ha cambiado algo en el servidor desde fuera de la pestaña que lleva en `detail`. */
 export const REMOTE_CHANGED = "servidor-cambiado";
 let nextDraft = 1;
 
-export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft }: Props) {
+/** Resumen de las diferencias de un panel, como «2 más recientes». */
+const COUNTED: Record<Mark, [string, string]> = {
+  only: ["solo está aquí", "solo están aquí"],
+  newer: ["más reciente", "más recientes"],
+  older: ["más antiguo", "más antiguos"],
+  different: ["distinto", "distintos"],
+};
+function tally(marks: Iterable<Mark>): string {
+  const all = [...marks];
+  const parts = (Object.keys(COUNTED) as Mark[]).flatMap((mark) => {
+    const n = all.filter((m) => m === mark).length;
+    return n > 0 ? [count(n, ...COUNTED[mark])] : [];
+  });
+  return parts.join(", ") || "sin diferencias";
+}
+
+export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft, onSchedule }: Props) {
   const [panes, setPanes] = useState<Record<Side, PaneState>>({ local: EMPTY, remote: EMPTY });
   const [selection, setSelection] = useState<Record<Side, string[]>>({ local: [], remote: [] });
   const [drives, setDrives] = useState<string[]>([]);
@@ -85,12 +126,22 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft }: Prop
   const [connecting, setConnecting] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
   const [dialog, setDialog] = useState<Dialog>(null);
-  const [tree, setTree] = useState(() => Number(localStorage.getItem(TREE) ?? 210));
+  const { tree } = usePrefs();
+  const [favorites, setFavorites] = useState<Favorites | null>(null);
+  const [comparing, setComparing] = useState(false);
+  const [onlyDifferent, setOnlyDifferent] = useState(false);
+  const [message, setMessage] = useState<{ side: Side; text: string } | null>(null);
+  // Elemento que hay que dejar a la vista cuando se cargue su carpeta.
+  const [reveal, setReveal] = useState<Record<Side, { name: string } | null>>({
+    local: null,
+    remote: null,
+  });
 
   const panesRef = useRef(panes);
   panesRef.current = panes;
   const connected = useRef(false);
   connected.current = server !== null;
+  const canUpload = server !== null && !server.readOnly;
   const alive = useRef(true);
   // Descarta las respuestas que llegan después de haber ido a otra carpeta.
   const visit = useRef({ local: 0, remote: 0 });
@@ -103,6 +154,21 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft }: Prop
   const select = useCallback((side: Side, names: string[]) => {
     setSelection((s) => ({ ...s, [side]: names }));
   }, []);
+
+  const show = useCallback(
+    (side: Side, name: string) => {
+      select(side, [name]);
+      setReveal((r) => ({ ...r, [side]: { name } }));
+    },
+    [select],
+  );
+
+  const flash = useCallback((side: Side, text: string) => setMessage({ side, text }), []);
+  useEffect(() => {
+    if (!message) return;
+    const timer = setTimeout(() => setMessage(null), FLASH);
+    return () => clearTimeout(timer);
+  }, [message]);
 
   const load = useCallback(
     async (side: Side, request: () => Promise<Listing>) => {
@@ -160,6 +226,18 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft }: Prop
     };
   }, [tab]);
 
+  const siteId = server?.siteId ?? null;
+  useEffect(() => {
+    setFavorites(null);
+    if (siteId) void api.getFavorites(siteId).then(setFavorites);
+  }, [siteId]);
+  const changeFavorites = (side: Side, paths: string[]) => {
+    if (!siteId || !favorites) return;
+    const next = { ...favorites, [side]: paths };
+    setFavorites(next);
+    void api.setFavorites(siteId, next).catch((e) => flash(side, errorText(e)));
+  };
+
   useEffect(() => {
     onInfo(tab, { server, busy: connecting });
   }, [tab, server, connecting, onInfo]);
@@ -216,7 +294,8 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft }: Prop
     async (params: ConnectParams, accept: string | null = null) => {
       // La contraseña no se guarda en la interfaz.
       const { protocol, host, user } = params;
-      await enter({ protocol, host, user, site: null }, () => api.connect(tab, params, accept), (e) => {
+      const next = { protocol, host, user, site: null, siteId: null, color: null, readOnly: false };
+      await enter(next, () => api.connect(tab, params, accept), (e) => {
         const info = asError(e);
         if (info.kind !== "untrusted") return false;
         setDialog({ type: "trust", info, retry: (accept) => void connect(params, accept) });
@@ -238,8 +317,9 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft }: Prop
         if (!listing) setDialog({ type: "password", site, error: null });
         return listing;
       };
-      const { protocol, host, user, name } = site;
-      const entered = await enter({ protocol, host, user, site: name }, request, (e) => {
+      const { protocol, host, user, name, id, color, readOnly } = site;
+      const next = { protocol, host, user, site: name, siteId: id, color, readOnly };
+      const entered = await enter(next, request, (e) => {
         const info = asError(e);
         if (info.kind === "untrusted") {
           const retry = (accept: string) => void connectSite(site, password, remember, accept);
@@ -264,6 +344,7 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft }: Prop
   const disconnect = useCallback(async () => {
     visit.current.remote++;
     setServer(null);
+    setComparing(false);
     patchPane("remote", EMPTY);
     select("remote", []);
     await api.disconnect(tab);
@@ -271,14 +352,15 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft }: Prop
   }, [onLog, patchPane, select, tab]);
 
   const transfer = useCallback(
-    async (request: TransferRequest) => {
-      if (!connected.current || request.names.length === 0) return;
+    async (request: TransferRequest, from = tab) => {
+      // Lo copiado en otra pestaña se baja con la conexión de aquella.
+      if ((from === tab && !connected.current) || request.names.length === 0) return;
       const { direction, names } = request;
       const key = nextDraft++;
       const label = names.length === 1 ? names[0]! : count(names.length, "elemento", "elementos");
       onDraft(key, { key, direction, label, error: null });
       try {
-        const prepared = await api.prepare(tab, request);
+        const prepared = await api.prepare(from, request);
         let mode: OnConflict | null = "overwrite";
         if (prepared.conflicts.length > 0) {
           // Si dos transferencias tienen que preguntar, lo hacen por turnos.
@@ -313,6 +395,32 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft }: Prop
     [transfer],
   );
 
+  const copy = (side: Side, names: string[]) => {
+    copyFiles({ tab, side, dir: panesRef.current[side].path, names });
+    flash(side, `${count(names.length, "elemento copiado", "elementos copiados")}. Pega en el otro panel.`);
+  };
+  const paste = (side: Side) => {
+    const clip = copiedFiles();
+    if (!clip) return flash(side, "No hay nada copiado.");
+    if (clip.side === side) return flash(side, "Esto se pega en el otro panel.");
+    if (side === "remote" && !canUpload) return flash(side, READ_ONLY);
+    const direction: Direction = side === "remote" ? "upload" : "download";
+    const targetDir = panesRef.current[side].path;
+    const request = { direction, sourceDir: clip.dir, names: clip.names, targetDir };
+    void transfer(request, side === "local" ? clip.tab : tab);
+  };
+
+  /** Lo que se suelta fuera de la ventana se baja a la carpeta del Explorador que haya debajo. */
+  const dropOutside = async (names: string[]) => {
+    const sourceDir = panesRef.current.remote.path;
+    try {
+      const targetDir = await api.dropFolder();
+      if (targetDir) await transfer({ direction: "download", sourceDir, names, targetDir });
+    } catch (e) {
+      flash("remote", errorText(e));
+    }
+  };
+
   // Archivos arrastrados desde el Explorador de Windows.
   const [dropping, setDropping] = useState(false);
   useEffect(() => {
@@ -322,7 +430,7 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft }: Prop
       const x = payload.position.x / window.devicePixelRatio;
       const y = payload.position.y / window.devicePixelRatio;
       const target = document.elementFromPoint(x, y);
-      const over = target?.closest("[data-pane=remote]") != null && connected.current;
+      const over = target?.closest("[data-pane=remote]") != null && canUpload;
       setDropping(over && payload.type !== "drop");
       if (!over || payload.type !== "drop") return;
       const targetDir =
@@ -336,14 +444,14 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft }: Prop
       }
     });
     return () => void stop.then((f) => f());
-  }, [transfer, visible]);
+  }, [transfer, visible, canUpload]);
 
   const createFolder = async (side: Side, name: string) => {
     const { path } = panes[side];
     await (side === "local" ? api.makeLocalDir(path, name) : api.makeRemoteDir(tab, path, name));
     setDialog(null);
     await refresh(side);
-    select(side, [name]);
+    show(side, name);
   };
 
   const rename = async (side: Side, from: string, to: string) => {
@@ -351,7 +459,7 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft }: Prop
     await (side === "local" ? api.renameLocal(path, from, to) : api.renameRemote(tab, path, from, to));
     setDialog(null);
     await refresh(side);
-    select(side, [to]);
+    show(side, to);
   };
 
   /** Hace algo largo sobre un panel y enseña lo que haya fallado. */
@@ -394,27 +502,62 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft }: Prop
       return [];
     });
 
-  const resizeTree = (event: PointerEvent) => {
+  const compress = async (names: string[], typed: string) => {
+    const { path } = panes.local;
+    setDialog(null);
+    void work("local", "Comprimiendo…", "No se ha podido comprimir", async () => {
+      // Si ya hay uno con ese nombre, se crea con otro.
+      const name = await api.compress(path, names, typed);
+      setReveal((r) => ({ ...r, local: { name } }));
+      return [];
+    });
+  };
+  const extract = (name: string) =>
+    void work("local", `Descomprimiendo ${name}…`, "No se ha podido descomprimir", async () => {
+      const folder = await api.extract(panes.local.path, name);
+      setReveal((r) => ({ ...r, local: { name: folder } }));
+      return [];
+    });
+  const { path: localPath } = panes.local;
+  const readPermissions = useCallback(
+    (names: string[]) => api.localPermissions(localPath, names),
+    [localPath],
+  );
+
+  const marks = useMemo(
+    () => (comparing ? compare(panes.local, panes.remote) : null),
+    [comparing, panes.local, panes.remote],
+  );
+
+  const resizeTree = (side: Side, event: PointerEvent) => {
     const from = event.clientX;
-    let width = tree;
+    const width = tree[side];
     const move = (e: globalThis.PointerEvent) => {
-      width = Math.min(480, Math.max(120, tree + e.clientX - from));
-      setTree(width);
+      setTree(side, Math.min(480, Math.max(110, width + e.clientX - from)));
     };
     const end = () => {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", end);
       window.removeEventListener("pointercancel", end);
-      localStorage.setItem(TREE, String(width));
     };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", end);
     window.addEventListener("pointercancel", end);
   };
-  const toggleTree = () => {
-    const width = tree > 0 ? 0 : 210;
-    setTree(width);
-    localStorage.setItem(TREE, String(width));
+  const treeButton = (side: Side) => {
+    const open = tree[side] > 0;
+    return (
+      <button
+        type="button"
+        className="tool"
+        title={open ? "Ocultar el árbol de carpetas" : "Mostrar el árbol de carpetas"}
+        aria-label="Árbol de carpetas"
+        aria-pressed={open}
+        onClick={() => setTree(side, open ? 0 : TREE_WIDTH[side])}
+      >
+        <Icon name="tree" />
+      </button>
+    );
   };
 
   const localHead = (
@@ -422,16 +565,7 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft }: Prop
       <Icon name="computer" />
       <h2>Este equipo</h2>
       <span className="gap" />
-      <button
-        type="button"
-        className="tool"
-        title={tree > 0 ? "Ocultar el árbol de carpetas" : "Mostrar el árbol de carpetas"}
-        aria-label="Árbol de carpetas"
-        aria-pressed={tree > 0}
-        onClick={toggleTree}
-      >
-        <Icon name="tree" />
-      </button>
+      {treeButton("local")}
     </>
   );
   const unsafe = server?.protocol === "ftp";
@@ -446,6 +580,11 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft }: Prop
         <Icon name={unsafe ? "unlock" : "lock"} />
         {PROTOCOLS[server.protocol].label}
       </span>
+      {server.readOnly && (
+        <span className="badge" title="Este sitio no deja subir, borrar ni cambiar nada">
+          Solo lectura
+        </span>
+      )}
       <span className="account">
         {server.user}@{server.host}
       </span>
@@ -456,6 +595,7 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft }: Prop
       <button type="button" onClick={() => void disconnect()}>
         Desconectar
       </button>
+      {treeButton("remote")}
     </>
   );
 
@@ -463,12 +603,15 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft }: Prop
   const sendButton = (from: Side) => {
     const names = selection[from];
     const verb = from === "local" ? "Subir" : "Bajar";
+    const locked = from === "local" && !canUpload;
     return (
       <button
         type="button"
         className={`send to-${other(from)}`}
-        disabled={names.length === 0}
-        title={names.length === 0 ? `Selecciona algo para ${verb.toLowerCase()}` : undefined}
+        disabled={names.length === 0 || locked}
+        title={
+          locked ? READ_ONLY : names.length === 0 ? `Selecciona algo para ${verb.toLowerCase()}` : undefined
+        }
         onClick={() => void send(from, names)}
       >
         <Icon name={from === "local" ? "upload" : "download"} />
@@ -484,7 +627,7 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft }: Prop
       title={side === "local" ? "Este equipo" : (server?.site ?? server?.host ?? "Servidor")}
       active={side === "local" || server !== null}
       // El árbol ya enseña las unidades.
-      drives={side === "local" && tree === 0 ? drives : []}
+      drives={side === "local" && tree.local === 0 ? drives : []}
       dropping={side === "remote" && dropping}
       selected={selection[side]}
       onSelect={(names) => select(side, names)}
@@ -495,25 +638,47 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft }: Prop
       onNewFolder={() => setDialog({ type: "folder", side })}
       onRename={(name) => setDialog({ type: "rename", side, name })}
       onDelete={(names) => setDialog({ type: "delete", side, names })}
-      onEdit={side === "remote" ? edit : undefined}
+      onEdit={side === "remote" && canUpload ? edit : undefined}
       onPermissions={
-        side === "remote" ? (names) => setDialog({ type: "permissions", names }) : undefined
+        side === "remote" && canUpload
+          ? (names) => setDialog({ type: "permissions", names })
+          : undefined
       }
+      locked={side === "remote" && !canUpload}
+      onSearch={() => setDialog({ type: "search", side })}
+      onPreview={(name) => setDialog({ type: "preview", side, name })}
+      onProperties={(names) => {
+        const { path: dir, entries } = panes[side];
+        setDialog({ type: "properties", side, dir, entries: entries.filter((e) => names.includes(e.name)) });
+      }}
+      onCopy={(names) => copy(side, names)}
+      onPaste={() => paste(side)}
+      onCompress={side === "local" ? (names) => setDialog({ type: "compress", names }) : undefined}
+      onExtract={side === "local" ? extract : undefined}
+      onDropOutside={side === "remote" ? (names) => void dropOutside(names) : undefined}
+      readPermissions={side === "local" ? readPermissions : undefined}
+      favorites={favorites?.[side]}
+      onFavorites={(paths) => changeFavorites(side, paths)}
+      marks={marks?.[side] ?? null}
+      onlyDifferent={onlyDifferent}
+      message={message?.side === side ? message.text : null}
+      reveal={reveal[side]}
       onSend={(names, target) => void send(side, names, target)}
-      canSend={server !== null}
+      canSend={side === "local" ? canUpload : server !== null}
       head={side === "local" ? localHead : remoteHead}
       aside={
-        side === "local" &&
-        tree > 0 && (
+        tree[side] > 0 && (
           <>
-            <div className="tree-box" style={{ width: tree }}>
+            <div className="tree-box" style={{ width: tree[side] }}>
               <FolderTree
-                path={panes.local.path}
-                entries={panes.local.entries}
-                onGo={(path) => void goTo("local", path)}
+                side={side}
+                tab={tab}
+                path={panes[side].path}
+                entries={panes[side].entries}
+                onGo={(path) => void goTo(side, path)}
               />
             </div>
-            <div className="splitter" onPointerDown={resizeTree} />
+            <div className="splitter" onPointerDown={(e) => resizeTree(side, e)} />
           </>
         )
       }
@@ -524,14 +689,53 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft }: Prop
   return (
     <div className="workspace" hidden={!visible}>
       {server ? (
-        <main className="panes">
-          {pane("local")}
-          <div className="channel">
-            {sendButton("local")}
-            {sendButton("remote")}
-          </div>
-          {pane("remote")}
-        </main>
+        <>
+          {marks && (
+            <div className="compare-bar">
+              {SIDES.map((side) => (
+                <span key={side}>
+                  <strong>{side === "local" ? "Este equipo" : "Servidor"}:</strong>{" "}
+                  {tally(marks[side].values())}
+                </span>
+              ))}
+              {!(panes.local.exactTimes && panes.remote.exactTimes) && (
+                <span title="El servidor no da la hora exacta de los archivos">
+                  Solo se comparan los tamaños.
+                </span>
+              )}
+              <span className="gap" />
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={onlyDifferent}
+                  onChange={(e) => setOnlyDifferent(e.target.checked)}
+                />
+                Ver solo las diferencias
+              </label>
+            </div>
+          )}
+          <main className="panes" style={{ "--site": siteColor(server.color) } as CSSProperties}>
+            {pane("local")}
+            <div className="channel">
+              {sendButton("local")}
+              {sendButton("remote")}
+              <button
+                type="button"
+                className="compare"
+                title="Resaltar en qué se diferencian las dos carpetas abiertas"
+                aria-pressed={comparing}
+                onClick={() => {
+                  setComparing(!comparing);
+                  setOnlyDifferent(false);
+                }}
+              >
+                <Icon name="compare" />
+                Comparar
+              </button>
+            </div>
+            {pane("remote")}
+          </main>
+        </>
       ) : (
         <StartPage
           visible={visible}
@@ -623,7 +827,58 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft }: Prop
           tab={tab}
           localDir={panes.local.path}
           remoteDir={panes.remote.path}
+          readOnly={!canUpload}
+          onSchedule={
+            siteId
+              ? (mode) => {
+                  close();
+                  const [localDir, remoteDir] = [panes.local.path, panes.remote.path];
+                  onSchedule({ site: siteId, mode, localDir, remoteDir });
+                }
+              : undefined
+          }
           onClose={close}
+        />
+      )}
+      {dialog?.type === "search" && (
+        <SearchDialog
+          tab={tab}
+          side={dialog.side}
+          dir={panes[dialog.side].path}
+          canSend={dialog.side === "local" ? canUpload : server !== null}
+          onShow={(dir, name) => {
+            const { side } = dialog;
+            close();
+            void goTo(side, dir).then(() => show(side, name));
+          }}
+          onSend={(sourceDir, name) => {
+            const { side } = dialog;
+            close();
+            const direction: Direction = side === "local" ? "upload" : "download";
+            const targetDir = panes[other(side)].path;
+            void transfer({ direction, sourceDir, names: [name], targetDir });
+          }}
+          onClose={close}
+        />
+      )}
+      {dialog?.type === "preview" && (
+        <PreviewDialog
+          tab={tab}
+          side={dialog.side}
+          dir={panes[dialog.side].path}
+          name={dialog.name}
+          onClose={close}
+        />
+      )}
+      {dialog?.type === "properties" && <PropertiesDialog tab={tab} {...dialog} onClose={close} />}
+      {dialog?.type === "compress" && (
+        <NameDialog
+          title="Comprimir en ZIP"
+          action="Comprimir"
+          initial={`${dialog.names.length === 1 ? dialog.names[0]!.replace(/(.)\.[^.]*$/, "$1") : "Archivos"}.zip`}
+          keepName
+          onClose={close}
+          onSubmit={(name) => compress(dialog.names, name)}
         />
       )}
     </div>

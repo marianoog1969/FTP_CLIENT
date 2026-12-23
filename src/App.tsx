@@ -1,14 +1,17 @@
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { Activity, type Draft } from "./Activity";
-import { api, errorText, isOpen, type Edit, type Job } from "./api";
+import { api, errorText, isOpen, type Edit, type Job, type Task } from "./api";
+import { siteColor } from "./colors";
 import { ConfirmDialog, ProblemsDialog } from "./Dialogs";
 import { AboutDialog, ManualDialog, UpdateDialog } from "./Help";
 import { count } from "./format";
 import { Icon } from "./Icon";
 import { Menu } from "./Menu";
+import { newSchedule, ScheduleDialog } from "./ScheduleDialog";
 import { SettingsDialog } from "./SettingsDialog";
+import { SETTINGS_CHANGED } from "./StartPage";
 import { newVersion } from "./updates";
 import { REMOTE_CHANGED, Workspace, type TabInfo } from "./Workspace";
 
@@ -19,6 +22,7 @@ type Dialog =
   | { type: "exit"; jobs: number; edits: number }
   | { type: "problem"; title: string; problems: string[] }
   | { type: "settings" }
+  | { type: "schedule"; draft: Task | null }
   | { type: "manual" }
   | { type: "about" }
   | null;
@@ -172,6 +176,11 @@ export function App() {
     return () => window.removeEventListener("keydown", keys);
   }, [active, addTab, askCloseTab]);
 
+  const schedule = useCallback(
+    (draft: Partial<Task>) => setDialog({ type: "schedule", draft: newSchedule(draft) }),
+    [],
+  );
+
   const uploadEdit = async (edit: Edit, force = false) => {
     setDialog(null);
     try {
@@ -217,7 +226,11 @@ export function App() {
           const server = info[id]?.server;
           const name = server ? (server.site ?? server.host) : info[id]?.busy ? "Conectando…" : "Nueva conexión";
           return (
-            <div key={id} className={`session-tab${id === active ? " active" : ""}`}>
+            <div
+              key={id}
+              className={`session-tab${id === active ? " active" : ""}${server?.color ? " colored" : ""}`}
+              style={{ "--site": siteColor(server?.color) } as CSSProperties}
+            >
               <button
                 type="button"
                 className="session-name"
@@ -257,6 +270,15 @@ export function App() {
             Versión {update} disponible
           </button>
         )}
+        <button
+          type="button"
+          className="tool"
+          title="Sincronizaciones programadas"
+          aria-label="Sincronizaciones programadas"
+          onClick={() => setDialog({ type: "schedule", draft: null })}
+        >
+          <Icon name="clock" />
+        </button>
         <button
           type="button"
           className="tool"
@@ -322,6 +344,7 @@ export function App() {
             onInfo={updateInfo}
             onLog={addLog}
             onDraft={updateDraft}
+            onSchedule={schedule}
           />
         ))}
       </div>
@@ -410,12 +433,15 @@ export function App() {
             localStorage.setItem(NOTIFY, wanted ? "si" : "no");
             if (!wanted) setUpdate(null);
           }}
+          onSaved={() => window.dispatchEvent(new Event(SETTINGS_CHANGED))}
           onClose={close}
         />
       )}
+      {dialog?.type === "schedule" && <ScheduleDialog draft={dialog.draft} onClose={close} />}
       {update && announcing && (
         <UpdateDialog
           version={update}
+          unsaved={edits.some((e) => e.changed)}
           onClose={(silence) => {
             if (silence) localStorage.setItem(SEEN, update);
             setAnnouncing(false);

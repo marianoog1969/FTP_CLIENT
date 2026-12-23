@@ -1,4 +1,6 @@
-export type Side = "local" | "remote";
+import type { Side } from "./api";
+
+export type { Side };
 
 export const other = (side: Side): Side => (side === "local" ? "remote" : "local");
 
@@ -10,9 +12,12 @@ export function childPath(dir: string, name: string): string {
 
 export const remoteParent = (path: string) => path.replace(/\/+[^/]*\/*$/, "") || "/";
 
-/** `path` es `base` o está dentro. Windows no distingue mayúsculas. */
-export function isInside(path: string, base: string): boolean {
+/** Ruta con la que comparar: Windows no distingue mayúsculas y los servidores, normalmente, sí. */
+export const plainPath = (side: Side, path: string) => (side === "local" ? path.toLowerCase() : path);
+
+/** `path` es `base` o está dentro. */
+export function isInside(side: Side, path: string, base: string): boolean {
   const separator = base.startsWith("/") ? "/" : "\\";
-  const [p, b] = [path.toLowerCase(), base.toLowerCase()];
+  const [p, b] = [plainPath(side, path), plainPath(side, base)];
   return p === b || p.startsWith(b.endsWith(separator) ? b : b + separator);
 }

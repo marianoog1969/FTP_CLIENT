@@ -1,5 +1,5 @@
 import { open } from "@tauri-apps/plugin-dialog";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { api, errorText, type Imported } from "./api";
 import { Modal, NameList } from "./Dialogs";
 import { count } from "./format";
@@ -14,18 +14,27 @@ export function ImportDialog({ onImported, onClose }: Props) {
   const [filezilla, setFilezilla] = useState<string | null | undefined>(undefined);
   const [result, setResult] = useState<Imported | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Archivo cifrado que espera su clave.
+  const [locked, setLocked] = useState<string | null>(null);
+  const [key, setKey] = useState("");
+  const [working, setWorking] = useState(false);
 
   useEffect(() => {
     void api.filezillaFile().then(setFilezilla);
   }, []);
 
-  const bring = async (path: string) => {
+  const bring = async (path: string, key: string | null = null) => {
     setError(null);
+    setWorking(true);
     try {
-      setResult(await api.importSites(path));
+      const imported = await api.importSites(path, key);
+      if (!imported) return setLocked(path);
+      setResult(imported);
       onImported();
     } catch (e) {
       setError(errorText(e));
+    } finally {
+      setWorking(false);
     }
   };
   const pick = async () => {
@@ -63,6 +72,43 @@ export function ImportDialog({ onImported, onClose }: Props) {
             Cerrar
           </button>
         </div>
+      </Modal>
+    );
+  }
+
+  if (locked) {
+    const submit = (event: FormEvent) => {
+      event.preventDefault();
+      void bring(locked, key);
+    };
+    return (
+      <Modal title="El archivo está protegido" onClose={onClose}>
+        <form className="form" onSubmit={submit}>
+          <label>
+            Clave con la que se exportó
+            <input
+              autoFocus
+              required
+              type="password"
+              autoComplete="off"
+              value={key}
+              onChange={(e) => setKey(e.target.value)}
+            />
+          </label>
+          {error && (
+            <p className="notice error" role="alert">
+              {error}
+            </p>
+          )}
+          <div className="actions">
+            <button type="button" onClick={onClose}>
+              Cancelar
+            </button>
+            <button type="submit" className="primary" disabled={working}>
+              {working ? "Abriendo…" : "Importar"}
+            </button>
+          </div>
+        </form>
       </Modal>
     );
   }

@@ -28,6 +28,7 @@ pub struct Session {
     browse: Mutex<Browse>,
     pool: Pool,
     closed: AtomicBool,
+    exact_times: AtomicBool,
 }
 
 struct Browse {
@@ -184,8 +185,10 @@ impl Session {
         let mut client = engine::connect(&ctx).await?;
         let home = client.home().await?;
         let (path, entries) = client.list(&home).await?;
+        let exact_times = AtomicBool::new(client.exact_times());
         let session = Self {
             ctx,
+            exact_times,
             browse: Mutex::new(Browse { client: Some(client), used: Instant::now() }),
             pool: Pool::new(DEFAULT_CONNECTIONS),
             closed: AtomicBool::new(false),
@@ -200,6 +203,7 @@ impl Session {
             browse: Mutex::new(Browse { client: None, used: Instant::now() }),
             pool: Pool::new(DEFAULT_CONNECTIONS),
             closed: AtomicBool::new(true),
+            exact_times: AtomicBool::new(false),
         }
     }
 
@@ -231,6 +235,7 @@ impl Session {
         loop {
             let mut lease = self.browse().await?;
             let result = timed(lease.client().list(path)).await;
+            self.exact_times.store(lease.client().exact_times(), Ordering::Relaxed);
             match lease.finish(result) {
                 Err(e) if e.is_lost() && !retried => {
                     retried = true;
@@ -239,6 +244,11 @@ impl Session {
                 other => return other,
             }
         }
+    }
+
+    /// Las fechas del último listado son exactas.
+    pub fn exact_times(&self) -> bool {
+        self.exact_times.load(Ordering::Relaxed)
     }
 
     pub async fn mkdir(&self, path: &str) -> Result<()> {

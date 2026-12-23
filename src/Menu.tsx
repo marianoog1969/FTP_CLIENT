@@ -6,6 +6,8 @@ export interface MenuItem {
   keys?: string;
   disabled?: boolean;
   danger?: boolean;
+  /** Con valor, el elemento se marca o se desmarca. */
+  checked?: boolean;
   run: () => void;
 }
 
@@ -73,7 +75,8 @@ export function Menu({ x, y, groups, onClose }: Props) {
             <button
               key={item.label}
               type="button"
-              role="menuitem"
+              role={item.checked === undefined ? "menuitem" : "menuitemcheckbox"}
+              aria-checked={item.checked}
               className={item.danger ? "risky" : undefined}
               disabled={item.disabled}
               onClick={() => {
@@ -81,7 +84,14 @@ export function Menu({ x, y, groups, onClose }: Props) {
                 item.run();
               }}
             >
-              {item.label}
+              {item.checked === undefined ? (
+                item.label
+              ) : (
+                <span>
+                  <span className="tick">{item.checked && "✓"}</span>
+                  {item.label}
+                </span>
+              )}
               {item.keys && <kbd>{item.keys}</kbd>}
             </button>
           ))}

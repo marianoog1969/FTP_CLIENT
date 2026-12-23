@@ -4,14 +4,20 @@ Cliente de escritorio para Windows con FTP, FTPS (explícito e implícito) y SFT
 
 - Varias conexiones a la vez, cada una en su pestaña.
 - Sitios guardados, a la vista al abrir el programa y en cada pestaña nueva, con las contraseñas en el Administrador de credenciales de Windows.
-- Importa los sitios de FileZilla. También se pueden exportar, sin contraseñas, para llevarlos a otro equipo.
+- Sitios agrupados en carpetas, con color, modo de solo lectura y carpetas favoritas.
+- Lista de sitios común en una carpeta de red, sin las contraseñas.
+- Importa los sitios de FileZilla. También se pueden exportar para llevarlos a otro equipo, sin contraseñas o con ellas cifradas con una clave.
 - Cola de transferencias con pausa, reintentos automáticos y reanudación, también tras cerrar el programa.
-- Varios archivos a la vez y límite de velocidad.
+- Varios archivos a la vez, límite de velocidad, historial y aviso de Windows al terminar una transferencia larga.
+- Conexión a través de un proxy SOCKS5 o HTTP.
 - Renombrar, borrar y cambiar permisos, también de carpetas enteras.
-- Sincronizar carpetas, con vista previa de cada cambio.
+- Comparar las dos carpetas abiertas y sincronizarlas, con vista previa de cada cambio o de forma programada.
 - Editar archivos del servidor con el Bloc de notas o el editor que se elija.
-- Árbol de carpetas de este equipo, como en el Explorador, y filtro por nombre en los dos paneles.
-- Manual integrado (F1) y aviso cuando hay una versión nueva.
+- Árbol de carpetas, filtro por nombre y búsqueda en subcarpetas en los dos paneles.
+- Arrastrar entre paneles, desde el Explorador y hacia él, o copiar y pegar con el teclado.
+- Vista previa de imágenes y textos, propiedades con el tamaño de cada carpeta y archivos ZIP en este equipo.
+- Columnas a elegir, iconos de Windows, tema claro u oscuro, tamaño del texto y densidad de la lista.
+- Manual integrado (F1) y actualización desde el propio programa cuando hay una versión nueva.
 
 Se distribuye como un único `.exe`, sin instalador. Necesita WebView2, que Windows 11 trae de serie.
 
@@ -42,12 +48,13 @@ Requiere `mingw-w64` y el destino `x86_64-pc-windows-gnu` de Rust.
 ## Publicar una versión
 
 El programa pregunta a GitHub por la última versión publicada (releases) y avisa si es mayor que la
-suya. Para publicar una:
+suya. Al pulsar «Actualizar» baja el `.exe` de esa release, comprueba la huella SHA-256 que da GitHub y
+sustituye el programa. Para publicar una:
 
 1. Cambia el número en `package.json`, `src-tauri/Cargo.toml` y `src-tauri/tauri.conf.json`.
 2. Compila el `.exe`.
-3. En GitHub, crea una release con la etiqueta `v` más ese número, por ejemplo `v0.3.0`, y adjunta el
-   `.exe`. Los borradores y las versiones preliminares no avisan.
+3. En GitHub, crea una release con la etiqueta `v` más ese número, por ejemplo `v0.3.0`, y adjunta un
+   solo `.exe`. Los borradores y las versiones preliminares no avisan.
 
 ## Cómo se comporta
 
@@ -55,7 +62,13 @@ suya. Para publicar una:
   para navegar. Si el servidor admite menos, usa las que deje.
 - **Cola.** Lo que no ha terminado se guarda en pausa. Los borrados pendientes de una sincronización no
   se guardan, porque días después puede que ya no sobren: hay que volver a sincronizar.
-
+- **Sincronizaciones programadas.** Solo se hacen con el programa abierto; las que se hayan pasado se
+  hacen al abrirlo. No reemplazan nada que sea más reciente en el destino, y no borran si el origen está
+  vacío.
+- **Solo lectura.** Lo impide el motor, no solo la interfaz: ninguna orden de escritura llega al servidor.
+- **Lista común.** Está en `sitios-comunes.json`, en la carpeta elegida, con una copia en cada equipo por
+  si la red falla. La contraseña que guarda cada persona vale solo para el servidor con el que se guardó:
+  si alguien cambia la dirección en la lista, se vuelve a pedir.
 - **Reanudar.** Las bajadas se escriben en `nombre.parcial` hasta que están completas. Si una
   transferencia se corta o se cierra el programa, al repetirla los archivos de más de 1 MB (4 MB en
   las subidas) siguen donde estaban, siempre que el original no haya cambiado. Antes de continuar una
@@ -70,6 +83,6 @@ suya. Para publicar una:
 ## Datos
 
 En `%LOCALAPPDATA%\es.clienteftp.app`: huellas de los servidores aceptados, sitios (sin contraseñas),
-archivos a medias, la cola, los ajustes y los datos de WebView2. Las contraseñas de los sitios están en el
+favoritas, archivos a medias, la cola, el historial, las sincronizaciones programadas, los ajustes y los datos de WebView2. Las contraseñas de los sitios están en el
 Administrador de credenciales, con el nombre `ClienteFTP/…`. Las copias de los archivos que se editan
 van a `%TEMP%\ClienteFTP`.

@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Permisos de la ventana principal",
   "windows": ["main"],
-  "permissions": ["core:default", "core:window:allow-destroy", "dialog:allow-open", "dialog:allow-save"]
+  "permissions": ["core:default", "core:window:allow-destroy", "core:window:allow-set-theme", "core:webview:allow-set-webview-zoom", "dialog:allow-open", "dialog:allow-save"]
 }

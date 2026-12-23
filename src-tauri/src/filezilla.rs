@@ -42,12 +42,13 @@ fn filled(text: &str) -> Option<String> {
 
 fn site(server: Node) -> std::result::Result<Incoming, String> {
     let host = text(server, "Host");
-    let mut name = filled(text(server, "Name")).unwrap_or_else(|| host.to_owned());
+    let name = filled(text(server, "Name")).unwrap_or_else(|| host.to_owned());
+    let mut group = String::new();
     // El nombre de una carpeta es el texto suelto que lleva dentro.
     for folder in server.ancestors().filter(|n| n.has_tag_name("Folder")) {
         let mut texts = folder.children().filter(|n| n.is_text()).filter_map(|n| n.text()).map(str::trim);
         if let Some(label) = texts.find(|t| !t.is_empty()) {
-            name = format!("{label}/{name}");
+            group = if group.is_empty() { label.to_owned() } else { format!("{label}/{group}") };
         }
     }
     let (protocol, port) = match text(server, "Protocol") {
@@ -85,6 +86,11 @@ fn site(server: Node) -> std::result::Result<Incoming, String> {
             key_file,
             remote_dir: remote_dir(text(server, "RemoteDir")),
             local_dir: filled(text(server, "LocalDir")),
+            group: filled(&group),
+            color: None,
+            read_only: false,
+            direct: false,
+            shared: false,
             has_password: false,
         },
     })
@@ -143,7 +149,8 @@ mod tests {
         let (sites, unknown) = parse(xml).unwrap();
         assert_eq!(unknown, ["Copias"]);
         let [shop, key, locked] = &sites[..] else { panic!("{}", sites.len()) };
-        assert_eq!((shop.site.name.as_str(), shop.site.protocol), ("Clientes/Tienda", Protocol::Ftps));
+        assert_eq!((shop.site.name.as_str(), shop.site.protocol), ("Tienda", Protocol::Ftps));
+        assert_eq!((shop.site.group.as_deref(), key.site.group.as_deref()), (Some("Clientes"), None));
         assert_eq!(shop.password.as_deref(), Some("clave-ñ"));
         assert_eq!(shop.site.remote_dir.as_deref(), Some("/var/año nuevo"));
         assert_eq!(shop.site.local_dir.as_deref(), Some("C:\\web"));
