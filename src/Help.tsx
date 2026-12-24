@@ -5,7 +5,7 @@ import { Modal } from "./Dialogs";
 import { bytes } from "./format";
 import { newVersion } from "./updates";
 
-const PUBLISHER = "Servicio de Informática CIS GUILLERMO MIRANDA - MURCIA";
+export const PUBLISHER = "Servicio de Informática CIS GUILLERMO MIRANDA - MURCIA";
 
 const Key = ({ children }: { children: ReactNode }) => <kbd>{children}</kbd>;
 
@@ -15,7 +15,8 @@ const CHAPTERS: { title: string; body: ReactNode }[] = [
     body: (
       <>
         <p>
-          Al abrir el programa salen tus sitios guardados, con los que has usado hace poco arriba. Haz
+          Al abrir el programa sale una bienvenida de dos segundos, que puedes saltar con un clic.
+          Después salen tus sitios guardados, con los que has usado hace poco arriba. Haz
           doble clic en uno para conectar. El lápiz abre sus datos, por si hay que cambiarlos.
         </p>
         <h4>Un servidor nuevo</h4>
