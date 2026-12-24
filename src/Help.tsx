@@ -247,7 +247,7 @@ const CHAPTERS: { title: string; body: ReactNode }[] = [
         <h4>Ordenarlos</h4>
         <p>
           Escribe una <b>Carpeta</b> en cada sitio para agruparlos en la lista. Con un <b>color</b>
-          reconocerás su pestaña de un vistazo.
+          reconocerás su pestaña y su nombre de un vistazo.
         </p>
         <h4>Solo lectura</h4>
         <p>

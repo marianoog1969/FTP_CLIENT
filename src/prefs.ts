@@ -11,8 +11,18 @@ export interface Column {
   visible: boolean;
 }
 
+/** Colores para los botones y para el lado del servidor. El ámbar no está: es el de este equipo. */
+export const ACCENTS = [
+  { key: "blue", label: "Azul" },
+  { key: "teal", label: "Turquesa" },
+  { key: "green", label: "Verde" },
+  { key: "purple", label: "Morado" },
+  { key: "graphite", label: "Grafito" },
+] as const;
+
 export interface Prefs {
   theme: "system" | "light" | "dark";
+  accent: (typeof ACCENTS)[number]["key"];
   /** En tanto por ciento. */
   zoom: number;
   density: "compact" | "normal" | "roomy";
@@ -32,25 +42,29 @@ const column = (key: ColumnKey, width: number, visible = true): Column => ({ key
 
 export const DEFAULTS: Prefs = {
   theme: "system",
+  accent: "blue",
   zoom: 100,
   density: "normal",
   nativeIcons: true,
   columns: {
     local: [
-      column("size", 76),
-      column("modified", 114),
+      column("size", 82),
+      column("modified", 96),
       column("type", 150, false),
       column("permissions", 130, false),
     ],
     remote: [
-      column("size", 76),
-      column("modified", 114),
+      column("size", 82),
+      column("modified", 96),
       column("type", 150, false),
-      column("permissions", 78),
+      column("permissions", 88),
     ],
   },
   tree: TREE_WIDTH,
 };
+
+/** Anchos de serie hasta la 0.4.0. Quien no los cambió pasa a los de ahora. */
+const OLD_WIDTHS: Partial<Record<ColumnKey, number>> = { size: 76, modified: 114, permissions: 78 };
 
 const KEY = "preferencias";
 
@@ -58,10 +72,11 @@ function read(): Prefs {
   try {
     const saved = JSON.parse(localStorage.getItem(KEY) ?? "{}") as Partial<Prefs>;
     const columns = (side: Side) =>
-      DEFAULTS.columns[side].map((c) => ({
-        ...c,
-        ...saved.columns?.[side]?.find((s) => s.key === c.key),
-      }));
+      DEFAULTS.columns[side].map((c) => {
+        const before = saved.columns?.[side]?.find((s) => s.key === c.key);
+        if (!before) return c;
+        return { ...before, width: before.width === OLD_WIDTHS[c.key] ? c.width : before.width };
+      });
     return {
       ...DEFAULTS,
       ...saved,
@@ -80,7 +95,12 @@ export function setPrefs(patch: Partial<Prefs>) {
   const before = current;
   current = { ...current, ...patch };
   localStorage.setItem(KEY, JSON.stringify(current));
-  if (before.theme !== current.theme || before.zoom !== current.zoom) applyLook();
+  if (
+    before.theme !== current.theme ||
+    before.accent !== current.accent ||
+    before.zoom !== current.zoom
+  )
+    applyLook();
   listeners.forEach((l) => l());
 }
 
@@ -98,9 +118,10 @@ const subscribe = (listener: () => void) => {
 };
 export const usePrefs = () => useSyncExternalStore(subscribe, () => current);
 
-/** Tema y tamaño. Hay que llamarla también al abrir el programa. */
+/** Tema, color y tamaño. Hay que llamarla también al abrir el programa. */
 export function applyLook() {
-  const { theme, zoom } = current;
+  const { theme, accent, zoom } = current;
+  document.documentElement.dataset.accent = accent;
   document.documentElement.style.colorScheme = theme === "system" ? "light dark" : theme;
   void getCurrentWindow().setTheme(theme === "system" ? null : theme);
   void getCurrentWebview().setZoom(zoom / 100);

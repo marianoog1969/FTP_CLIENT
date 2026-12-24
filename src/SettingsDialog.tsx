@@ -2,7 +2,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { useEffect, useState, type FormEvent } from "react";
 import { api, errorText, type Proxy, type Settings } from "./api";
 import { Modal } from "./Dialogs";
-import { setPrefs, usePrefs, ZOOMS, type Prefs } from "./prefs";
+import { ACCENTS, setPrefs, usePrefs, ZOOMS, type Prefs } from "./prefs";
 
 interface Props {
   notify: boolean;
@@ -78,6 +78,24 @@ export function SettingsDialog({ notify, onNotify, onSaved, onClose }: Props) {
           <option value="dark">Oscuro</option>
         </select>
       </label>
+      <div className="field">
+        Color principal
+        <div className="accents" role="radiogroup" aria-label="Color principal">
+          {ACCENTS.map(({ key, label }) => (
+            <button
+              key={key}
+              type="button"
+              role="radio"
+              data-accent={key}
+              aria-checked={prefs.accent === key}
+              onClick={() => setPrefs({ accent: key })}
+            >
+              <i />
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
       <label>
         Tamaño del texto
         <select value={prefs.zoom} onChange={(e) => setPrefs({ zoom: Number(e.target.value) })}>

@@ -15,7 +15,7 @@ import { MARK_SIGNS, MARKS, type Marks } from "./compare";
 import { useFileTypes } from "./fileTypes";
 import { matcher } from "./filter";
 import { bytes, count, when } from "./format";
-import { fileIcon, Icon } from "./Icon";
+import { FileIcon, Icon } from "./Icon";
 import { Menu, type MenuItem } from "./Menu";
 import { PathBar } from "./PathBar";
 import { childPath, type Side } from "./paths";
@@ -469,7 +469,7 @@ export function FilePane(props: Props) {
   const grid = {
     gridTemplateColumns: [`minmax(${NAME_WIDTH}px, 1fr)`, ...columns.map((c) => `${c.width}px`)].join(" "),
   };
-  const minWidth = columns.reduce((sum, c) => sum + c.width, NAME_WIDTH + 40);
+  const minWidth = columns.reduce((sum, c) => sum + c.width, NAME_WIDTH + 44);
 
   return (
     <section
@@ -668,8 +668,10 @@ export function FilePane(props: Props) {
                       <span className="col-name" title={entry.name}>
                         {native ? (
                           <img className="icon" src={native} alt="" draggable={false} />
+                        ) : entry.kind === "file" ? (
+                          <FileIcon name={entry.name} />
                         ) : (
-                          <Icon name={entry.kind === "file" ? fileIcon(entry.name) : "folder"} />
+                          <Icon name="folder" />
                         )}
                         <span>{entry.name}</span>
                         {entry.isLink && <em>enlace</em>}

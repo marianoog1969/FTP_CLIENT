@@ -41,27 +41,33 @@ const PATHS = {
 
 export type IconName = keyof typeof PATHS;
 
-export const Icon = ({ name }: { name: IconName }) => (
-  <svg className={`icon icon-${name}`} viewBox="0 0 16 16" aria-hidden="true">
+export const Icon = ({ name, tint }: { name: IconName; tint?: string }) => (
+  <svg className={`icon icon-${name}`} viewBox="0 0 16 16" data-tint={tint} aria-hidden="true">
     <path d={PATHS[name]} />
   </svg>
 );
 
-const KINDS: [IconName, string][] = [
-  ["pictures", "png jpg jpeg gif webp svg bmp ico tif tiff psd ai"],
-  ["music", "mp3 wav flac ogg m4a aac"],
-  ["videos", "mp4 mkv avi mov webm wmv"],
-  ["documents", "pdf doc docx odt rtf txt md xls xlsx ods csv ppt pptx odp log"],
-  ["archive", "zip rar 7z gz tar tgz bz2 xz iso"],
+/** Icono, color y extensiones de cada tipo de archivo. */
+const KINDS: [IconName, string, string][] = [
+  ["pictures", "image", "png jpg jpeg gif webp svg bmp ico tif tiff psd ai"],
+  ["music", "audio", "mp3 wav flac ogg m4a aac"],
+  ["videos", "video", "mp4 mkv avi mov webm wmv"],
+  ["documents", "pdf", "pdf"],
+  ["documents", "text", "doc docx odt rtf txt md log"],
+  ["documents", "sheet", "xls xlsx ods csv"],
+  ["documents", "slides", "ppt pptx odp"],
+  ["archive", "archive", "zip rar 7z gz tar tgz bz2 xz iso"],
   [
+    "code",
     "code",
     "html htm css scss js mjs ts tsx jsx php py rb java c cpp cs h rs go json xml yml yaml sql sh bat ps1 ini conf env htaccess",
   ],
 ];
 const BY_EXTENSION = new Map(
-  KINDS.flatMap(([icon, list]) => list.split(" ").map((e) => [e, icon] as const)),
+  KINDS.flatMap(([name, tint, list]) => list.split(" ").map((e) => [e, { name, tint }] as const)),
 );
 
-/** Icono según la extensión del archivo. */
-export const fileIcon = (name: string): IconName =>
-  BY_EXTENSION.get(name.slice(name.lastIndexOf(".") + 1).toLowerCase()) ?? "file";
+/** Icono y color según la extensión del archivo. */
+export const FileIcon = ({ name }: { name: string }) => (
+  <Icon {...(BY_EXTENSION.get(name.slice(name.lastIndexOf(".") + 1).toLowerCase()) ?? { name: "file" })} />
+);

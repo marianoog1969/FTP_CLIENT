@@ -1,9 +1,11 @@
 import { open } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type FormEvent } from "react";
+import icon from "../src-tauri/icons/icon.png";
 import { api, errorText, type ConnectParams, type Protocol, type Site } from "./api";
 import { SITE_COLORS, siteColor } from "./colors";
 import { ExportDialog } from "./ExportDialog";
 import { when } from "./format";
+import { PUBLISHER } from "./Help";
 import { Icon } from "./Icon";
 import { ImportDialog } from "./ImportDialog";
 import { PROTOCOLS } from "./protocols";
@@ -30,7 +32,9 @@ const NEW: Site = {
 export const SETTINGS_CHANGED = "ajustes-cambiados";
 /** Últimos sitios usados, del más reciente al más antiguo. */
 const RECENT = "sitios-recientes";
-const MAX_RECENT = 4;
+/** Los que salen arriba, y los que se recuerdan para decir cuándo se usó cada uno. */
+const MAX_RECENT = 3;
+const MAX_REMEMBERED = 200;
 /** Carpetas de la lista que están plegadas. */
 const FOLDED = "carpetas-plegadas";
 const collator = new Intl.Collator("es", { numeric: true, sensitivity: "base" });
@@ -61,6 +65,13 @@ function readRecent(): Recent[] {
   } catch {
     return [];
   }
+}
+
+/** «Usado hoy, 9:30» o «Usado el 22 dic, 11:15». */
+function lastUse(time: number | undefined): string {
+  if (time === undefined) return "Sin usar todavía";
+  const date = when(time);
+  return `Usado ${/^\d/.test(date) ? "el " : ""}${date}`;
 }
 
 interface Props {
@@ -177,7 +188,7 @@ export function StartPage({ visible, connecting, error, onSite, onShowLog, onCon
 
   const enter = (target: Site) => {
     const others = readRecent().filter((r) => r.id !== target.id);
-    const recent = [{ id: target.id, time: Date.now() }, ...others].slice(0, MAX_RECENT);
+    const recent = [{ id: target.id, time: Date.now() }, ...others].slice(0, MAX_REMEMBERED);
     localStorage.setItem(RECENT, JSON.stringify(recent));
     onSite(target);
   };
@@ -479,7 +490,8 @@ export function StartPage({ visible, connecting, error, onSite, onShowLog, onCon
     );
   }
 
-  const card = (s: Site, time?: number) => (
+  const used = readRecent();
+  const card = (s: Site) => (
     <div
       key={s.id}
       className={`site-card${s.color ? " colored" : ""}`}
@@ -502,7 +514,10 @@ export function StartPage({ visible, connecting, error, onSite, onShowLog, onCon
         <span>
           {s.user}@{s.host}
         </span>
-        {time && <small>{when(time)}</small>}
+        <span className="facts">
+          <b className={s.protocol === "ftp" ? "unsafe" : undefined}>{PROTOCOLS[s.protocol].label}</b>
+          {lastUse(used.find((r) => r.id === s.id)?.time)}
+        </span>
       </button>
       {s.shared && (
         <em title="Está en la lista común">
@@ -520,13 +535,17 @@ export function StartPage({ visible, connecting, error, onSite, onShowLog, onCon
       </button>
     </div>
   );
-  const recent = readRecent().flatMap(({ id, time }) => {
-    const found = sites?.find((s) => s.id === id);
-    return found ? [{ site: found, time }] : [];
-  });
+  const recent = used.flatMap(({ id }) => sites?.find((s) => s.id === id) ?? []).slice(0, MAX_RECENT);
 
   return (
     <main ref={page} className="start sites">
+      <div className="brand">
+        <img src={icon} alt="" width={44} height={44} />
+        <div>
+          <strong>Cliente FTP</strong>
+          <span>{PUBLISHER}</span>
+        </div>
+      </div>
       <header>
         <h1>Sitios</h1>
         {(sites?.length ?? 0) > 0 && (
@@ -569,7 +588,7 @@ export function StartPage({ visible, connecting, error, onSite, onShowLog, onCon
       {wanted === "" && recent.length > 0 && (
         <section aria-label="Usados hace poco">
           <h2>Usados hace poco</h2>
-          <div className="site-cards">{recent.map(({ site, time }) => card(site, time))}</div>
+          <div className="site-cards">{recent.map(card)}</div>
         </section>
       )}
       {grouped(shown).map(({ name, sites }) => {

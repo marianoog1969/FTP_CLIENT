@@ -590,7 +590,7 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft, onSche
   const remoteHead = server && (
     <>
       <Icon name="server" />
-      <h2 title={`${server.user}@${server.host}`}>{server.site ?? server.host}</h2>
+      <h2 className="site-tag" title={`${server.user}@${server.host}`}>{server.site ?? server.host}</h2>
       <span
         className={`safety${unsafe ? " unsafe" : ""}`}
         title={unsafe ? "La contraseña y los archivos viajan sin cifrar" : "Conexión cifrada"}

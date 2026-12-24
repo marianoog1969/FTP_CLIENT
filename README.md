@@ -17,7 +17,7 @@ Cliente de escritorio para Windows con FTP, FTPS (explícito e implícito) y SFT
 - Árbol de carpetas, filtro por nombre y búsqueda en subcarpetas en los dos paneles.
 - Arrastrar entre paneles, desde el Explorador y hacia él, o copiar y pegar con el teclado.
 - Vista previa de imágenes y textos, propiedades con el tamaño de cada carpeta y archivos ZIP en este equipo.
-- Columnas a elegir, iconos de Windows, tema claro u oscuro, tamaño del texto y densidad de la lista.
+- Columnas a elegir, iconos de Windows o los del programa, tema claro u oscuro, color principal, tamaño del texto y densidad de la lista.
 - Bienvenida de dos segundos al abrir, que se salta con un clic.
 - Manual integrado (F1) y actualización desde el propio programa cuando hay una versión nueva.
 
