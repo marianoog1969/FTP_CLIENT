@@ -47,6 +47,7 @@ function reveal(key: string) {
 
 /** Árbol de carpetas, como el panel izquierdo del Explorador. */
 export function FolderTree({ side, tab, path, entries, onGo, base }: Props) {
+  // Fuera de la carpeta del sitio hace falta el árbol entero.
   const start = base && base !== "/" && isInside(side, path, base) ? base : null;
   const prefix = useId();
   const plain = useCallback((path: string) => plainPath(side, path), [side]);
@@ -65,9 +66,10 @@ export function FolderTree({ side, tab, path, entries, onGo, base }: Props) {
   useEffect(() => {
     if (side === "local") void api.localPlaces().then(setRoots);
     else if (start) {
+      setOpen((all) => new Set(all).add(keyOf(0, start)));
       setRoots([{ name: start.split("/").pop()!, path: start, expandable: true, kind: "server" }]);
     } else setRoots(ROOT);
-  }, [side, start]);
+  }, [side, start, keyOf]);
 
   const read = useCallback(async (folder: string) => {
     // Una carpeta sin permiso de lectura se queda sin rama, igual que en el Explorador.

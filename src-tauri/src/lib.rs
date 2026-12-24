@@ -191,6 +191,13 @@ struct LogLine {
     line: String,
 }
 
+/// La conexión de una pestaña se ha perdido o se ha recuperado.
+#[derive(Clone, Serialize)]
+struct Link {
+    tab: u64,
+    up: bool,
+}
+
 /// Registro que se ve en una pestaña.
 fn log_to(app: AppHandle, tab: u64) -> engine::Log {
     Arc::new(move |line: String| {
@@ -207,7 +214,10 @@ async fn open_session(
     start: Option<String>,
 ) -> Result<Listing> {
     state.end_session(tab).await;
-    let ctx = state.context(app, tab, params)?;
+    let ctx = state.context(app.clone(), tab, params)?;
+    let on_link = Box::new(move |up| {
+        let _ = app.emit("link", Link { tab, up });
+    });
     if let Some(fingerprint) = accept {
         state.trust.accept(&ctx.trust_key(), &fingerprint)?;
     }
@@ -220,7 +230,9 @@ async fn open_session(
     }
     session.set_connections(state.settings.get().connections);
     let exact_times = session.exact_times();
-    state.sessions.lock().unwrap().insert(tab, Arc::new(session));
+    let session = Arc::new(session);
+    tauri::async_runtime::spawn(Session::watch(Arc::downgrade(&session), on_link));
+    state.sessions.lock().unwrap().insert(tab, session);
     Ok(Listing { path, entries, exact_times })
 }
 

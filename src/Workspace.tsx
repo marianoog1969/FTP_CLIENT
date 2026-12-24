@@ -39,10 +39,8 @@ import { FilePane } from "./FilePane";
 import { FolderTree } from "./FolderTree";
 import { count } from "./format";
 import { Icon } from "./Icon";
-import { idea } from "./ideas";
 import type { MenuItem } from "./Menu";
-import type { Command } from "./Palette";
-import { childPath, isInside, other, remoteParent, type Side } from "./paths";
+import { childPath, other, remoteParent, type Side } from "./paths";
 import { setTree, TREE_WIDTH, usePrefs } from "./prefs";
 import { PreviewDialog } from "./PreviewDialog";
 import { PropertiesDialog } from "./PropertiesDialog";
@@ -50,7 +48,6 @@ import { PROTOCOLS, type Server } from "./protocols";
 import { SearchDialog } from "./SearchDialog";
 import { StartPage } from "./StartPage";
 import { SyncDialog } from "./SyncDialog";
-import { useNarrow } from "./useNarrow";
 
 interface PaneState extends Listing {
   loading: boolean;
@@ -78,6 +75,8 @@ type Dialog =
 export interface TabInfo {
   server: Server | null;
   busy: boolean;
+  /** Hay conexión con el servidor. Falso si se ha cortado. */
+  up: boolean;
 }
 
 interface Props {
@@ -88,10 +87,8 @@ interface Props {
   onLog: (tab: number, line: string) => void;
   onDraft: (key: number, draft: Draft | null) => void;
   onSchedule: (draft: Partial<Task>) => void;
-  /** Sitio con el que conectar en cuanto se pida desde fuera. */
-  start?: Site;
-  /** Aquí deja la pestaña lo que se puede hacer en ella. */
-  commands: Record<number, () => Command[]>;
+  /** Enseña el registro de la conexión. */
+  onShowLog: () => void;
 }
 
 const EMPTY: PaneState = {
@@ -106,39 +103,35 @@ const READ_ONLY = "Este sitio es de solo lectura.";
 const SIDES: Side[] = ["local", "remote"];
 /** Lo que dura a la vista un aviso breve. */
 const FLASH = 4000;
+/** Se ha pedido volver a conectar la pestaña que lleva en `detail`. */
+export const RECONNECT = "reconectar";
 /** Se ha cambiado algo en el servidor desde fuera de la pestaña que lleva en `detail`. */
 export const REMOTE_CHANGED = "servidor-cambiado";
 let nextDraft = 1;
 
-/** Resumen de las diferencias de un panel, como «2 más recientes». */
+/** Cuántas diferencias hay de cada clase, como «2 más recientes». */
 const COUNTED: Record<Mark, [string, string]> = {
   only: ["solo está aquí", "solo están aquí"],
   newer: ["más reciente", "más recientes"],
   older: ["más antiguo", "más antiguos"],
   different: ["distinto", "distintos"],
 };
-function tally(marks: Iterable<Mark>): string {
-  const all = [...marks];
-  const parts = (Object.keys(COUNTED) as Mark[]).flatMap((mark) => {
-    const n = all.filter((m) => m === mark).length;
-    return n > 0 ? [count(n, ...COUNTED[mark])] : [];
-  });
-  return parts.join(", ") || "sin diferencias";
-}
 
-/** El mismo resumen, que además explica los signos de las listas. */
-function Legend({ marks }: { marks: Mark[] }) {
-  const parts = (Object.keys(COUNTED) as Mark[]).filter((m) => marks.includes(m));
-  if (parts.length === 0) return "sin diferencias";
-  return parts.map((mark) => (
-    <span key={mark} className={`legend mark-${mark}`}>
-      <em className="sign">{MARK_SIGNS[mark]}</em>
+/** Resumen de las diferencias de un panel. Explica también los signos de la lista. */
+function Differences({ marks }: { marks: Mark[] }) {
+  const kinds = (Object.keys(COUNTED) as Mark[]).filter((m) => marks.includes(m));
+  if (kinds.length === 0) return "sin diferencias";
+  return kinds.map((mark) => (
+    <span key={mark} className="legend">
+      <em className="sign" aria-hidden="true">
+        {MARK_SIGNS[mark]}
+      </em>
       {count(marks.filter((m) => m === mark).length, ...COUNTED[mark])}
     </span>
   ));
 }
 
-export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft, onSchedule, start, commands }: Props) {
+export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft, onSchedule, onShowLog }: Props) {
   const [panes, setPanes] = useState<Record<Side, PaneState>>({ local: EMPTY, remote: EMPTY });
   const [selection, setSelection] = useState<Record<Side, string[]>>({ local: [], remote: [] });
   const [drives, setDrives] = useState<string[]>([]);
@@ -150,13 +143,9 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft, onSche
   const [favorites, setFavorites] = useState<Favorites | null>(null);
   const [comparing, setComparing] = useState(false);
   const [onlyDifferent, setOnlyDifferent] = useState(false);
-  const narrow = useNarrow();
-  // Panel que se ve cuando no caben los dos.
-  const [shown, setShown] = useState<Side>("local");
-  // Carpeta en la que empieza el sitio.
-  const [base, setBase] = useState<string | undefined>();
-  // Carpetas que se corresponden, mientras se navega en paralelo.
-  const [linked, setLinked] = useState<Record<Side, string> | null>(null);
+  // Carpeta del sitio: el árbol del servidor empieza en ella.
+  const [base, setBase] = useState("/");
+  const [up, setUp] = useState(true);
   const [message, setMessage] = useState<{ side: Side; text: string } | null>(null);
   // Elemento que hay que dejar a la vista cuando se cargue su carpeta.
   const [reveal, setReveal] = useState<Record<Side, { name: string } | null>>({
@@ -198,12 +187,12 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft, onSche
   }, [message]);
 
   const load = useCallback(
-    async (side: Side, request: () => Promise<Listing>): Promise<string | null> => {
+    async (side: Side, request: () => Promise<Listing>) => {
       const turn = ++visit.current[side];
       patchPane(side, { loading: true, error: null });
       try {
         const listing = await request();
-        if (turn !== visit.current[side]) return null;
+        if (turn !== visit.current[side]) return;
         const moved = listing.path !== panesRef.current[side].path;
         patchPane(side, { ...listing, loading: false });
         if (moved) select(side, []);
@@ -211,11 +200,9 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft, onSche
           const names = new Set(listing.entries.map((e) => e.name));
           setSelection((s) => ({ ...s, [side]: s[side].filter((n) => names.has(n)) }));
         }
-        return listing.path;
       } catch (e) {
-        if (turn !== visit.current[side]) return null;
+        if (turn !== visit.current[side]) return;
         patchPane(side, { loading: false, error: errorText(e) });
-        return null;
       }
     },
     [patchPane, select],
@@ -236,22 +223,6 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft, onSche
     },
     [load, tab],
   );
-
-  /** Al navegar en paralelo, abre en el otro panel la carpeta que corresponde a la de este. */
-  const follow = async (side: Side, going: Promise<string | null>) => {
-    const path = await going;
-    if (!path || !linked || !isInside(side, path, linked[side])) return;
-    const parts = path.slice(linked[side].length).split(/[\\/]/).filter(Boolean);
-    const target = parts.reduce(childPath, linked[other(side)]);
-    if (target === panesRef.current[other(side)].path) return;
-    try {
-      const listing = await (side === "remote" ? api.listLocal(target) : api.listRemote(tab, target));
-      await load(other(side), () => Promise.resolve(listing));
-      flash(other(side), "Abierta a la vez que en el otro panel");
-    } catch {
-      flash(other(side), `Aquí no está la carpeta «${parts.at(-1) ?? target}»`);
-    }
-  };
 
   const refresh = useCallback((side: Side) => goTo(side, panesRef.current[side].path), [goTo]);
 
@@ -284,8 +255,15 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft, onSche
   };
 
   useEffect(() => {
-    onInfo(tab, { server, busy: connecting });
-  }, [tab, server, connecting, onInfo]);
+    onInfo(tab, { server, busy: connecting, up });
+  }, [tab, server, connecting, up, onInfo]);
+
+  useEffect(() => {
+    const stop = listen<{ tab: number; up: boolean }>("link", ({ payload }) => {
+      if (payload.tab === tab) setUp(payload.up);
+    });
+    return () => void stop.then((f) => f());
+  }, [tab]);
 
   // Cuando una transferencia acaba o se detiene, su carpeta de destino ha cambiado.
   useEffect(() => {
@@ -301,8 +279,10 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft, onSche
     const changed = (e: Event) => {
       if ((e as CustomEvent<number>).detail === tab && connected.current) void refresh("remote");
     };
-    window.addEventListener(REMOTE_CHANGED, changed);
-    return () => window.removeEventListener(REMOTE_CHANGED, changed);
+    // Volver a leer la carpeta abre otra conexión si hace falta.
+    const events = [REMOTE_CHANGED, RECONNECT];
+    events.forEach((name) => window.addEventListener(name, changed));
+    return () => events.forEach((name) => window.removeEventListener(name, changed));
   }, [tab, refresh]);
 
   /** Parte común de conectar a mano y desde un sitio. */
@@ -320,9 +300,9 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft, onSche
         visit.current.remote++;
         patchPane("remote", { ...EMPTY, ...listing });
         select("remote", []);
-        setServer(next);
         setBase(listing.path);
-        setLinked(null);
+        setUp(true);
+        setServer(next);
         return true;
       } catch (e) {
         if (alive.current && !onError(e)) {
@@ -387,13 +367,6 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft, onSche
     },
     [enter, goTo, onLog, tab],
   );
-
-  const started = useRef<Site | undefined>(undefined);
-  useEffect(() => {
-    if (!start || started.current === start) return;
-    started.current = start;
-    void connectSite(start);
-  }, [start, connectSite]);
 
   const disconnect = useCallback(async () => {
     visit.current.remote++;
@@ -598,60 +571,19 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft, onSche
     window.addEventListener("pointerup", end);
     window.addEventListener("pointercancel", end);
   };
-  const treeButton = (side: Side) => {
+  const treeItem = (side: Side): MenuItem => {
     const open = tree[side] > 0;
-    return (
-      <button
-        type="button"
-        className="tool"
-        title={open ? "Ocultar el árbol de carpetas" : "Mostrar el árbol de carpetas"}
-        aria-label="Árbol de carpetas"
-        aria-pressed={open}
-        onClick={() => setTree(side, open ? 0 : TREE_WIDTH[side])}
-      >
-        <Icon name="tree" />
-      </button>
-    );
-  };
-
-  const moreItems = (side: Side): MenuItem[] => [
-    {
+    return {
       label: "Árbol de carpetas",
-      checked: tree[side] > 0,
-      run: () => setTree(side, tree[side] > 0 ? 0 : TREE_WIDTH[side]),
-    },
-  ];
-
-  commands[tab] = () => {
-    if (!server) return [];
-    const folders = SIDES.flatMap((side) =>
-      panes[side].entries
-        .filter((e) => e.kind === "dir")
-        .map((e): Command => {
-          const path = childPath(panes[side].path, e.name);
-          const run = () => void goTo(side, path);
-          return { group: "Carpetas", icon: "folder", label: e.name, detail: `${side === "local" ? "Este equipo" : "Servidor"}, ${path}`, run };
-        }),
-    );
-    const action = (icon: Command["icon"], label: string, run: () => void, keys?: string): Command => ({
-      group: "Acciones", icon, label, run, keys,
-    });
-    return [
-      ...folders,
-      action("sync", "Sincronizar las dos carpetas", () => setDialog({ type: "sync" })),
-      action("compare", "Comparar las dos carpetas", () => setComparing(!comparing)),
-      action("find", "Buscar en el servidor", () => setDialog({ type: "search", side: "remote" })),
-      action("newFolder", "Nueva carpeta en el servidor", () => setDialog({ type: "folder", side: "remote" })),
-      action("close", "Desconectar", () => void disconnect()),
-    ];
+      checked: open,
+      run: () => setTree(side, open ? 0 : TREE_WIDTH[side]),
+    };
   };
 
   const localHead = (
     <>
       <Icon name="computer" />
       <h2>Este equipo</h2>
-      <span className="gap" />
-      {!narrow && !idea(42) && treeButton("local")}
     </>
   );
   const unsafe = server?.protocol === "ftp";
@@ -665,6 +597,13 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft, onSche
       >
         <Icon name={unsafe ? "unlock" : "lock"} />
         {PROTOCOLS[server.protocol].label}
+      </span>
+      <span
+        className={`link-state${up ? "" : " down"}`}
+        role="status"
+        title={up ? "Conectado" : "Se ha cortado la conexión. Pulsa Actualizar (F5) para volver a conectar."}
+      >
+        <span>{up ? "Conectado" : "Sin conexión"}</span>
       </span>
       {server.readOnly && (
         <span className="badge" title="Este sitio no deja subir, borrar ni cambiar nada">
@@ -681,7 +620,6 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft, onSche
       <button type="button" onClick={() => void disconnect()}>
         Desconectar
       </button>
-      {!narrow && !idea(42) && treeButton("remote")}
     </>
   );
 
@@ -713,14 +651,14 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft, onSche
       title={side === "local" ? "Este equipo" : (server?.site ?? server?.host ?? "Servidor")}
       active={side === "local" || server !== null}
       // El árbol ya enseña las unidades.
-      drives={side === "local" && (narrow || tree.local === 0) ? drives : []}
+      drives={side === "local" && tree.local === 0 ? drives : []}
       dropping={side === "remote" && dropping}
       selected={selection[side]}
       onSelect={(names) => select(side, names)}
-      onGo={(path) => void follow(side, goTo(side, path))}
-      onOpen={(name) => void follow(side, goTo(side, childPath(panes[side].path, name)))}
-      onUp={() => void follow(side, goUp(side))}
-      more={moreItems(side)}
+      onGo={(path) => void goTo(side, path)}
+      onOpen={(name) => void goTo(side, childPath(panes[side].path, name))}
+      onUp={() => void goUp(side)}
+      more={[treeItem(side)]}
       onRefresh={() => void refresh(side)}
       onNewFolder={() => setDialog({ type: "folder", side })}
       onRename={(name) => setDialog({ type: "rename", side, name })}
@@ -754,7 +692,7 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft, onSche
       canSend={side === "local" ? canUpload : server !== null}
       head={side === "local" ? localHead : remoteHead}
       aside={
-        !narrow && tree[side] > 0 && (
+        tree[side] > 0 && (
           <>
             <div className="tree-box" style={{ width: tree[side] }}>
               <FolderTree
@@ -762,8 +700,8 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft, onSche
                 tab={tab}
                 path={panes[side].path}
                 entries={panes[side].entries}
-                onGo={(path) => void follow(side, goTo(side, path))}
-                base={idea(35) && side === "remote" ? base : undefined}
+                onGo={(path) => void goTo(side, path)}
+                base={side === "remote" ? base : undefined}
               />
             </div>
             <div className="splitter" onPointerDown={(e) => resizeTree(side, e)} />
@@ -783,7 +721,7 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft, onSche
               {SIDES.map((side) => (
                 <span key={side}>
                   <strong>{side === "local" ? "Este equipo" : "Servidor"}:</strong>{" "}
-                  {idea(34) ? <Legend marks={[...marks[side].values()]} /> : tally(marks[side].values())}
+                  <Differences marks={[...marks[side].values()]} />
                 </span>
               ))}
               {!(panes.local.exactTimes && panes.remote.exactTimes) && (
@@ -802,33 +740,11 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft, onSche
               </label>
             </div>
           )}
-          {narrow && (
-            <div className="switch" role="tablist" aria-label="Panel a la vista">
-              {SIDES.map((side) => (
-                // Lleva `data-pane` para que se pueda soltar encima lo que se arrastra.
-                <button
-                  key={side}
-                  type="button"
-                  role="tab"
-                  data-pane={side}
-                  className={side}
-                  aria-selected={shown === side}
-                  onClick={() => setShown(side)}
-                >
-                  <Icon name={side === "local" ? "computer" : "server"} />
-                  {side === "local" ? "Este equipo" : "Servidor"}
-                </button>
-              ))}
-            </div>
-          )}
-          <main
-            className={`panes${narrow ? ` single show-${shown}` : ""}`}
-            style={{ "--site": siteColor(server.color) } as CSSProperties}
-          >
+          <main className="panes" style={{ "--site": siteColor(server.color) } as CSSProperties}>
             {pane("local")}
             <div className="channel">
-              {(!narrow || shown === "local") && sendButton("local")}
-              {(!narrow || shown === "remote") && sendButton("remote")}
+              {sendButton("local")}
+              {sendButton("remote")}
               <button
                 type="button"
                 className="compare"
@@ -842,18 +758,6 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft, onSche
                 <Icon name="compare" />
                 Comparar
               </button>
-              {idea(40) && (
-                <button
-                  type="button"
-                  className="compare parallel"
-                  title="Al entrar en una carpeta, el otro panel abre la equivalente"
-                  aria-pressed={linked !== null}
-                  onClick={() => setLinked(linked ? null : { local: panes.local.path, remote: panes.remote.path })}
-                >
-                  <Icon name="link" />
-                  En paralelo
-                </button>
-              )}
             </div>
             {pane("remote")}
           </main>
@@ -863,6 +767,7 @@ export function Workspace({ tab, visible, editor, onInfo, onLog, onDraft, onSche
           visible={visible}
           connecting={connecting}
           error={connectError}
+          onShowLog={onShowLog}
           onSite={(site) => void connectSite(site)}
           onConnect={(params) => void connect(params)}
         />

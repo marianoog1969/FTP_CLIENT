@@ -16,7 +16,6 @@ import { useFileTypes } from "./fileTypes";
 import { matcher } from "./filter";
 import { bytes, count, when } from "./format";
 import { fileIcon, Icon } from "./Icon";
-import { idea } from "./ideas";
 import { Menu, type MenuItem } from "./Menu";
 import { PathBar } from "./PathBar";
 import { childPath, type Side } from "./paths";
@@ -510,33 +509,20 @@ export function FilePane(props: Props) {
           </select>
         )}
         <PathBar path={path} disabled={!active} onGo={props.onGo} />
-        {favorites && !idea(42) && (
-          <button
-            type="button"
-            className="tool"
-            title="Carpetas favoritas de este sitio"
-            aria-label="Carpetas favoritas"
-            aria-haspopup="menu"
-            aria-pressed={favorites.includes(path)}
-            onClick={(e) => openBelow(e, favoriteGroups(favorites))}
-          >
-            <Icon name="star" />
-          </button>
-        )}
         <button
           type="button"
-          className="tool"
+          className="labelled"
           title="Buscar en esta carpeta y en sus subcarpetas (Ctrl+Mayús+F)"
           aria-label="Buscar en subcarpetas"
           disabled={!active}
           onClick={props.onSearch}
         >
           <Icon name="find" />
-          {idea(41) && "Buscar"}
+          <span>Buscar</span>
         </button>
         <button
           type="button"
-          className="tool"
+          className="labelled"
           title="Filtrar por nombre (Ctrl+F)"
           aria-label="Filtrar por nombre"
           aria-pressed={filter !== null}
@@ -544,44 +530,18 @@ export function FilePane(props: Props) {
           onClick={toggleFilter}
         >
           <Icon name="search" />
-          {idea(41) && "Filtrar"}
+          <span>Filtrar</span>
         </button>
-        {!idea(42) && (
-          <>
         <button
           type="button"
-          className="tool"
-          title="Actualizar (F5)"
-          aria-label="Actualizar"
+          className="labelled more"
+          aria-haspopup="menu"
           disabled={!active}
-          onClick={props.onRefresh}
+          onClick={(e) => openBelow(e, moreGroups())}
         >
-          <Icon name="refresh" />
+          <Icon name="more" />
+          Más
         </button>
-        <button
-          type="button"
-          className="tool"
-          title="Nueva carpeta"
-          aria-label="Nueva carpeta"
-          disabled={!active || props.locked}
-          onClick={props.onNewFolder}
-        >
-          <Icon name="newFolder" />
-        </button>
-          </>
-        )}
-        {idea(42) && (
-          <button
-            type="button"
-            className="more"
-            aria-haspopup="menu"
-            disabled={!active}
-            onClick={(e) => openBelow(e, moreGroups())}
-          >
-            <Icon name="more" />
-            Más
-          </button>
-        )}
       </div>
 
       {filter !== null && (
@@ -713,14 +673,11 @@ export function FilePane(props: Props) {
                         )}
                         <span>{entry.name}</span>
                         {entry.isLink && <em>enlace</em>}
-                        {mark &&
-                          (idea(34) ? (
-                            <em className="sign" title={MARKS[mark]} aria-label={MARKS[mark]}>
-                              {MARK_SIGNS[mark]}
-                            </em>
-                          ) : (
-                            <em className="mark">{MARKS[mark]}</em>
-                          ))}
+                        {mark && (
+                          <em className="sign" role="img" title={MARKS[mark]} aria-label={MARKS[mark]}>
+                            {MARK_SIGNS[mark]}
+                          </em>
+                        )}
                       </span>
                       {columns.map((c) => {
                         const text = cell(entry, c.key);

@@ -3,12 +3,13 @@
 Cliente de escritorio para Windows con FTP, FTPS (explícito e implícito) y SFTP. Rust, Tauri 2 y React.
 
 - Varias conexiones a la vez, cada una en su pestaña.
-- Sitios guardados, a la vista al abrir el programa y en cada pestaña nueva, con las contraseñas en el Administrador de credenciales de Windows.
+- Sitios guardados, a la vista al abrir el programa y en cada pestaña nueva, con los usados hace poco arriba y con las contraseñas en el Administrador de credenciales de Windows.
 - Sitios agrupados en carpetas, con color, modo de solo lectura y carpetas favoritas.
 - Lista de sitios común en una carpeta de red, sin las contraseñas.
 - Importa los sitios de FileZilla. También se pueden exportar para llevarlos a otro equipo, sin contraseñas o con ellas cifradas con una clave.
 - Cola de transferencias con pausa, reintentos automáticos y reanudación, también tras cerrar el programa.
 - Varios archivos a la vez, límite de velocidad, historial y aviso de Windows al terminar una transferencia larga.
+- Estado de la conexión a la vista y aviso si se corta.
 - Conexión a través de un proxy SOCKS5 o HTTP.
 - Renombrar, borrar y cambiar permisos, también de carpetas enteras.
 - Comparar las dos carpetas abiertas y sincronizarlas, con vista previa de cada cambio o de forma programada, también con el programa cerrado.
@@ -60,6 +61,8 @@ sustituye el programa. Para publicar una:
 
 - **Varios archivos a la vez.** Cada conexión abre hasta 8, según los ajustes, además de la que sirve
   para navegar. Si el servidor admite menos, usa las que deje.
+- **Conexión.** Cada 30 segundos se comprueba que siga viva. Si se ha caído, el programa intenta
+  reconectar una vez. Si no puede, avisa y no insiste hasta que se pida algo al servidor.
 - **Cola.** Lo que no ha terminado se guarda en pausa. Los borrados pendientes de una sincronización no
   se guardan, porque días después puede que ya no sobren: hay que volver a sincronizar.
 - **Sincronizaciones programadas.** Con el programa abierto las hace él. Con el programa cerrado, el

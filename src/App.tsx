@@ -1,22 +1,19 @@
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
-import { Activity, type Draft } from "./Activity";
-import { api, errorText, isOpen, type Edit, type Job, type Site, type Task } from "./api";
+import { Activity, type ActivityTab, type Draft } from "./Activity";
+import { api, canRetry, errorText, isOpen, type Edit, type Job, type Task } from "./api";
 import { siteColor } from "./colors";
 import { ConfirmDialog, ProblemsDialog } from "./Dialogs";
 import { AboutDialog, ManualDialog, UpdateDialog } from "./Help";
 import { count } from "./format";
 import { Icon } from "./Icon";
-import { idea } from "./ideas";
 import { Menu } from "./Menu";
-import { Palette, type Command } from "./Palette";
 import { newSchedule, ScheduleDialog } from "./ScheduleDialog";
 import { SettingsDialog } from "./SettingsDialog";
 import { SETTINGS_CHANGED } from "./StartPage";
-import { Toasts } from "./Toasts";
 import { newVersion } from "./updates";
-import { REMOTE_CHANGED, Workspace, type TabInfo } from "./Workspace";
+import { RECONNECT, REMOTE_CHANGED, Workspace, type TabInfo } from "./Workspace";
 
 type Dialog =
   | { type: "overwriteEdit"; edit: Edit }
@@ -52,13 +49,15 @@ export function App() {
   const [notify, setNotify] = useState(() => localStorage.getItem(NOTIFY) !== "no");
   const [update, setUpdate] = useState<string | null>(null);
   const [announcing, setAnnouncing] = useState(false);
+  // Pestaña de la actividad que se ha pedido ver desde un aviso.
+  const [shown, setShown] = useState<{ tab: ActivityTab } | null>(null);
+  const showLog = useCallback(() => setShown({ tab: "log" }), []);
+  // Transferencias con fallos cuyo aviso sigue a la vista.
+  const [failed, setFailed] = useState<Job[]>([]);
+  // Pestañas sin conexión cuyo aviso se ha cerrado; vuelve a salir si se corta otra vez.
+  const [quiet, setQuiet] = useState<ReadonlySet<number>>(new Set());
   const [help, setHelp] = useState<{ x: number; y: number } | null>(null);
   const closeHelp = useCallback(() => setHelp(null), []);
-
-  // Buscador de acciones. Cada pestaña dice qué se puede hacer en ella.
-  const [palette, setPalette] = useState<Command[] | null>(null);
-  const commands = useRef<Record<number, () => Command[]>>({});
-  const [starting, setStarting] = useState<Record<number, Site>>({});
 
   const nextTab = useRef(2);
   const latest = useRef({ tabs, info, jobs, edits, dialog });
@@ -73,6 +72,7 @@ export function App() {
 
   const updateInfo = useCallback((tab: number, next: TabInfo) => {
     setInfo((all) => ({ ...all, [tab]: next }));
+    if (next.up) setQuiet((all) => new Set([...all].filter((id) => id !== tab)));
   }, []);
 
   const updateDraft = useCallback((key: number, draft: Draft | null) => {
@@ -85,13 +85,22 @@ export function App() {
   useEffect(() => {
     const stops = [
       listen<{ tab: number; line: string }>("log", ({ payload }) => addLog(payload.tab, payload.line)),
-      listen<Job>("transfer", ({ payload }) =>
+      listen<Job>("transfer", ({ payload }) => {
         setJobs((all) =>
           all.some((j) => j.id === payload.id)
             ? all.map((j) => (j.id === payload.id ? payload : j))
             : [payload, ...all],
-        ),
-      ),
+        );
+        if (canRetry(payload)) {
+          const reasons = payload.error ? [payload.error] : payload.problems;
+          reasons.forEach((text) => addLog(payload.tab, `${payload.label}: ${text}`));
+        }
+        // Al reintentarla, su aviso deja de valer.
+        setFailed((all) => {
+          const rest = all.filter((j) => j.id !== payload.id);
+          return canRetry(payload) ? [...rest, payload] : rest.length < all.length ? rest : all;
+        });
+      }),
       listen<Edit[]>("edits", ({ payload }) => {
         setEdits(payload);
         const changed = new Set(payload.filter((e) => e.changed).map((e) => e.id));
@@ -152,33 +161,6 @@ export function App() {
     setDialog(null);
   }, []);
 
-  const openPalette = useCallback(async () => {
-    const here = commands.current[active]?.() ?? [];
-    const sites = (await api.listSites()).map(
-      (site): Command => ({
-        group: "Sitios",
-        icon: "server",
-        label: site.name,
-        detail: `${site.user}@${site.host}`,
-        run: () => {
-          // En una pestaña conectada se abre en otra.
-          const id = latest.current.info[active]?.server ? nextTab.current++ : active;
-          if (id !== active) setTabs((all) => [...all, id]);
-          setStarting((all) => ({ ...all, [id]: site }));
-          setActive(id);
-        },
-      }),
-    );
-    setPalette([
-      ...sites,
-      ...here,
-      { group: "Acciones", icon: "add", label: "Pestaña nueva", keys: "Ctrl+T", run: addTab },
-      { group: "Acciones", icon: "clock", label: "Sincronizaciones programadas", run: () => setDialog({ type: "schedule", draft: null }) },
-      { group: "Acciones", icon: "settings", label: "Ajustes", run: () => setDialog({ type: "settings" }) },
-      { group: "Acciones", icon: "help", label: "Manual", keys: "F1", run: () => setDialog({ type: "manual" }) },
-    ]);
-  }, [active, addTab]);
-
   const askCloseTab = useCallback(
     (id: number) => {
       const jobs = latest.current.jobs.filter(
@@ -200,7 +182,6 @@ export function App() {
       if (!e.ctrlKey || e.altKey || document.querySelector("dialog[open]")) return;
       const { tabs } = latest.current;
       if (e.key === "t") addTab();
-      else if (e.key === "k" && idea(39)) void openPalette();
       else if (e.key === "w") askCloseTab(active);
       else if (e.key === "Tab") {
         const at = tabs.indexOf(active);
@@ -210,7 +191,7 @@ export function App() {
     };
     window.addEventListener("keydown", keys);
     return () => window.removeEventListener("keydown", keys);
-  }, [active, addTab, askCloseTab, openPalette]);
+  }, [active, addTab, askCloseTab]);
 
   const schedule = useCallback(
     (draft: Partial<Task>) => setDialog({ type: "schedule", draft: newSchedule(draft) }),
@@ -250,6 +231,7 @@ export function App() {
     setDrafts((all) => all.filter((d) => d.error === null));
     for (const job of jobs) if (!isOpen(job)) void api.remove(job.id);
     setJobs((all) => all.filter(isOpen));
+    setFailed([]);
   };
 
   const close = () => setDialog(null);
@@ -300,13 +282,6 @@ export function App() {
           <Icon name="add" />
         </button>
         <span className="gap" />
-        {idea(39) && (
-          <button type="button" className="palette-button" onClick={() => void openPalette()}>
-            <Icon name="search" />
-            Buscar o hacer…
-            <kbd>Ctrl+K</kbd>
-          </button>
-        )}
         {update && (
           <button type="button" className="new-version" onClick={() => setAnnouncing(true)}>
             <Icon name="downloads" />
@@ -378,6 +353,63 @@ export function App() {
             </button>
           </div>
         ))}
+        {tabs.map((id) => {
+          const { server, up } = info[id] ?? {};
+          if (!server || up || quiet.has(id)) return null;
+          return (
+            <div key={`corte${id}`} className="notice bar error" role="alert">
+              <span>
+                Se ha cortado la conexión con <strong>{server.site ?? server.host}</strong>.
+              </span>
+              <button type="button" onClick={showLog}>
+                Ver registro
+              </button>
+              <button
+                type="button"
+                onClick={() => window.dispatchEvent(new CustomEvent(RECONNECT, { detail: id }))}
+              >
+                Volver a conectar
+              </button>
+              <button
+                type="button"
+                className="tool"
+                aria-label="Cerrar el aviso"
+                onClick={() => setQuiet((all) => new Set(all).add(id))}
+              >
+                <Icon name="close" />
+              </button>
+            </div>
+          );
+        })}
+        {failed.length > 0 && (
+          <div className="notice bar error" role="alert">
+            <span>
+              {failed.length === 1 ? (
+                <>
+                  No se ha podido {failed[0]!.direction === "upload" ? "subir" : "bajar"} todo:{" "}
+                  <strong>{failed[0]!.label}</strong>. {failed[0]!.error ?? failed[0]!.problems[0]}
+                </>
+              ) : (
+                `${failed.length} transferencias han tenido fallos.`
+              )}
+            </span>
+            <button type="button" onClick={showLog}>
+              Ver registro
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShown({ tab: "jobs" });
+                setFailed([]);
+              }}
+            >
+              Ver transferencias
+            </button>
+            <button type="button" className="tool" aria-label="Cerrar el aviso" onClick={() => setFailed([])}>
+              <Icon name="close" />
+            </button>
+          </div>
+        )}
         {tabs.map((id) => (
           <Workspace
             key={id}
@@ -388,11 +420,9 @@ export function App() {
             onLog={addLog}
             onDraft={updateDraft}
             onSchedule={schedule}
-            start={starting[id]}
-            commands={commands.current}
+            onShowLog={showLog}
           />
         ))}
-        {idea(44) && <Toasts jobs={jobs} onRetry={(job) => void resume([job])} />}
       </div>
 
       <Activity
@@ -409,9 +439,8 @@ export function App() {
         onResume={(wanted) => void resume(wanted)}
         onUploadEdit={(edit) => void uploadEdit(edit)}
         onCloseEdit={closeEdit}
+        show={shown}
       />
-
-      {palette && <Palette commands={palette} onClose={() => setPalette(null)} />}
 
       {dialog?.type === "overwriteEdit" && (
         <ConfirmDialog

@@ -4,7 +4,6 @@ import { api, canRetry, isOpen, type Direction, type Edit, type Job } from "./ap
 import { History } from "./History";
 import { bytes, count, duration } from "./format";
 import { Icon } from "./Icon";
-import { idea } from "./ideas";
 
 /** Transferencia que todavía se está preparando o que no ha llegado a la cola. */
 export interface Draft {
@@ -25,21 +24,25 @@ interface Props {
   onResume: (jobs: Job[]) => void;
   onUploadEdit: (edit: Edit) => void;
   onCloseEdit: (edit: Edit) => void;
+  /** Pestaña que se ha pedido desde un aviso. Cada petición es un objeto nuevo. */
+  show: { tab: ActivityTab } | null;
 }
 
+export type ActivityTab = "jobs" | "edits" | "history" | "log";
+
 export function Activity(props: Props) {
-  const { drafts, jobs, edits, log } = props;
-  const [tab, setTab] = useState<"jobs" | "edits" | "history" | "log">("jobs");
+  const { drafts, jobs, edits, log, show } = props;
+  const [tab, setTab] = useState<ActivityTab>("jobs");
   const [expanded, setExpanded] = useState(false);
   const end = useRef<HTMLDivElement>(null);
-  // Plegado no estorba mientras no hay nada; se abre solo con la primera transferencia o edición.
+  // Plegado no estorba mientras no hay nada; se abre solo con la primera edición.
   const total = jobs.length + drafts.length + edits.length;
   const before = useRef(0);
   useEffect(() => {
     if (total > before.current && before.current === 0) {
-      // Con el progreso en la barra no hace falta abrir la lista.
-      if (!idea(38) || edits.length > 0) setExpanded(true);
       setTab(edits.length > 0 ? "edits" : "jobs");
+      // El progreso de las transferencias ya se ve en la barra.
+      if (edits.length > 0) setExpanded(true);
     }
     before.current = total;
   }, [total, edits.length]);
@@ -47,8 +50,16 @@ export function Activity(props: Props) {
     if (tab === "log") end.current?.scrollIntoView({ block: "end" });
   }, [tab, log, expanded]);
 
+  useEffect(() => {
+    if (!show) return;
+    setTab(show.tab);
+    setExpanded(true);
+  }, [show]);
+
   const active = jobs.filter((j) => j.state === "running" || j.state === "waiting");
   const paused = jobs.filter((j) => j.state === "paused");
+  // Con la lista plegada, cómo ha quedado la última.
+  const last = jobs.find((j) => !isOpen(j));
   const finished = jobs.some((j) => !isOpen(j)) || drafts.some((d) => d.error !== null);
 
   const pickEditor = async () => {
@@ -82,7 +93,11 @@ export function Activity(props: Props) {
         {tabButton("edits", "Edición", edits.length)}
         {tabButton("history", "Historial", 0)}
         {tabButton("log", "Registro", 0)}
-        {idea(38) && active.length > 0 ? <Overall jobs={active} /> : <span className="gap" />}
+        {active.length > 0 ? (
+          <Overall jobs={active} />
+        ) : (
+          <span className="gap last">{!expanded && last && `${last.label}: ${status(last)}`}</span>
+        )}
         {tab === "jobs" && active.length > 0 && (
           <button type="button" onClick={() => active.forEach((j) => void api.pause(j.id))}>
             Pausar todo
@@ -211,7 +226,12 @@ function Overall({ jobs }: { jobs: Job[] }) {
     <div className={`overall job ${jobs.every((j) => j.direction === "download") ? "download" : "upload"}`}>
       <Icon name={first!.direction} />
       <strong>{what}</strong>
-      <div className="track" role="progressbar" aria-label="Progreso total" aria-valuenow={Math.round(ratio * 100)}>
+      <div
+        className="track"
+        role="progressbar"
+        aria-label="Progreso total"
+        aria-valuenow={Math.round(ratio * 100)}
+      >
         <div style={{ transform: `scaleX(${ratio})` }} />
       </div>
       <span>{details.join(" · ")}</span>
