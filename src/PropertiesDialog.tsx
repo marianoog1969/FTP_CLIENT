@@ -2,7 +2,7 @@ import { listen } from "@tauri-apps/api/event";
 import { useEffect, useState } from "react";
 import { api, asError, errorText, newTask, type Access, type Entry, type Size } from "./api";
 import { Modal } from "./Dialogs";
-import { bytes, count, when } from "./format";
+import { bytes, count, exactly } from "./format";
 import type { Side } from "./paths";
 
 interface Props {
@@ -87,7 +87,7 @@ export function PropertiesDialog({ tab, side, dir, entries, onClose }: Props) {
         {only && only.modified !== null && (
           <>
             <dt>Modificado</dt>
-            <dd>{when(only.modified)}</dd>
+            <dd>{exactly(only.modified)}</dd>
           </>
         )}
         {only?.permissions && (

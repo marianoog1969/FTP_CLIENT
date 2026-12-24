@@ -24,20 +24,25 @@ interface Props {
   onResume: (jobs: Job[]) => void;
   onUploadEdit: (edit: Edit) => void;
   onCloseEdit: (edit: Edit) => void;
+  /** Pestaña que se ha pedido desde un aviso. Cada petición es un objeto nuevo. */
+  show: { tab: ActivityTab } | null;
 }
 
+export type ActivityTab = "jobs" | "edits" | "history" | "log";
+
 export function Activity(props: Props) {
-  const { drafts, jobs, edits, log } = props;
-  const [tab, setTab] = useState<"jobs" | "edits" | "history" | "log">("jobs");
+  const { drafts, jobs, edits, log, show } = props;
+  const [tab, setTab] = useState<ActivityTab>("jobs");
   const [expanded, setExpanded] = useState(false);
   const end = useRef<HTMLDivElement>(null);
-  // Plegado no estorba mientras no hay nada; se abre solo con la primera transferencia o edición.
+  // Plegado no estorba mientras no hay nada; se abre solo con la primera edición.
   const total = jobs.length + drafts.length + edits.length;
   const before = useRef(0);
   useEffect(() => {
     if (total > before.current && before.current === 0) {
-      setExpanded(true);
       setTab(edits.length > 0 ? "edits" : "jobs");
+      // El progreso de las transferencias ya se ve en la barra.
+      if (edits.length > 0) setExpanded(true);
     }
     before.current = total;
   }, [total, edits.length]);
@@ -45,8 +50,16 @@ export function Activity(props: Props) {
     if (tab === "log") end.current?.scrollIntoView({ block: "end" });
   }, [tab, log, expanded]);
 
+  useEffect(() => {
+    if (!show) return;
+    setTab(show.tab);
+    setExpanded(true);
+  }, [show]);
+
   const active = jobs.filter((j) => j.state === "running" || j.state === "waiting");
   const paused = jobs.filter((j) => j.state === "paused");
+  // Con la lista plegada, cómo ha quedado la última.
+  const last = jobs.find((j) => !isOpen(j));
   const finished = jobs.some((j) => !isOpen(j)) || drafts.some((d) => d.error !== null);
 
   const pickEditor = async () => {
@@ -80,7 +93,11 @@ export function Activity(props: Props) {
         {tabButton("edits", "Edición", edits.length)}
         {tabButton("history", "Historial", 0)}
         {tabButton("log", "Registro", 0)}
-        <span className="gap" />
+        {active.length > 0 ? (
+          <Overall jobs={active} />
+        ) : (
+          <span className="gap last">{!expanded && last && `${last.label}: ${status(last)}`}</span>
+        )}
         {tab === "jobs" && active.length > 0 && (
           <button type="button" onClick={() => active.forEach((j) => void api.pause(j.id))}>
             Pausar todo
@@ -190,6 +207,35 @@ export function Activity(props: Props) {
         </div>
       )}
     </section>
+  );
+}
+
+/** Progreso de todo lo que está en marcha, a la vista aunque la lista esté plegada. */
+function Overall({ jobs }: { jobs: Job[] }) {
+  const sum = (of: (p: NonNullable<Job["progress"]>) => number) =>
+    jobs.reduce((total, j) => total + (j.progress ? of(j.progress) : 0), 0);
+  const [done, total, speed] = [sum((p) => p.bytesDone), sum((p) => p.bytesTotal), sum((p) => p.speed ?? 0)];
+  const ratio = total > 0 ? done / total : 0;
+  const [first] = jobs;
+  const what = jobs.length === 1 ? first!.label : count(jobs.length, "transferencia", "transferencias");
+  const details = [
+    `${Math.floor(ratio * 100)} %`,
+    ...(speed > 0 ? [`${bytes(speed)}/s`, `quedan ${duration((total - done) / speed)}`] : []),
+  ];
+  return (
+    <div className={`overall job ${jobs.every((j) => j.direction === "download") ? "download" : "upload"}`}>
+      <Icon name={first!.direction} />
+      <strong>{what}</strong>
+      <div
+        className="track"
+        role="progressbar"
+        aria-label="Progreso total"
+        aria-valuenow={Math.round(ratio * 100)}
+      >
+        <div style={{ transform: `scaleX(${ratio})` }} />
+      </div>
+      <span>{details.join(" · ")}</span>
+    </div>
   );
 }
 

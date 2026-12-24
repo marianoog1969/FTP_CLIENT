@@ -11,11 +11,11 @@ import {
   type ReactNode,
 } from "react";
 import type { Entry } from "./api";
-import { MARKS, type Marks } from "./compare";
+import { MARK_SIGNS, MARKS, type Marks } from "./compare";
 import { useFileTypes } from "./fileTypes";
 import { matcher } from "./filter";
 import { bytes, count, when } from "./format";
-import { fileIcon, Icon } from "./Icon";
+import { FileIcon, Icon } from "./Icon";
 import { Menu, type MenuItem } from "./Menu";
 import { PathBar } from "./PathBar";
 import { childPath, type Side } from "./paths";
@@ -82,6 +82,8 @@ interface Props {
   reveal: { name: string } | null;
   /** Envía al otro lado; `target` es la carpeta de destino si no es la que está abierta. */
   onSend: (names: string[], target?: string) => void;
+  /** Órdenes del panel que van en su menú «Más». */
+  more: MenuItem[];
   /** Cabecera del panel. */
   head: ReactNode;
   /** Va a la izquierda de la lista. */
@@ -357,6 +359,15 @@ export function FilePane(props: Props) {
     return [...(saved.length > 0 ? [saved.map((p) => ({ label: p, run: () => props.onGo(p) }))] : []), [toggle]];
   };
 
+  const moreGroups = (): MenuItem[][] => [
+    [
+      { label: "Nueva carpeta…", disabled: props.locked, run: props.onNewFolder },
+      { label: "Actualizar", keys: "F5", run: props.onRefresh },
+      ...props.more,
+    ],
+    ...(favorites ? favoriteGroups(favorites) : []),
+  ];
+
   const openBelow = (event: MouseEvent, groups: MenuItem[][]) => {
     const box = event.currentTarget.getBoundingClientRect();
     setMenu({ x: box.left, y: box.bottom + 4, groups });
@@ -458,7 +469,7 @@ export function FilePane(props: Props) {
   const grid = {
     gridTemplateColumns: [`minmax(${NAME_WIDTH}px, 1fr)`, ...columns.map((c) => `${c.width}px`)].join(" "),
   };
-  const minWidth = columns.reduce((sum, c) => sum + c.width, NAME_WIDTH + 40);
+  const minWidth = columns.reduce((sum, c) => sum + c.width, NAME_WIDTH + 44);
 
   return (
     <section
@@ -498,32 +509,20 @@ export function FilePane(props: Props) {
           </select>
         )}
         <PathBar path={path} disabled={!active} onGo={props.onGo} />
-        {favorites && (
-          <button
-            type="button"
-            className="tool"
-            title="Carpetas favoritas de este sitio"
-            aria-label="Carpetas favoritas"
-            aria-haspopup="menu"
-            aria-pressed={favorites.includes(path)}
-            onClick={(e) => openBelow(e, favoriteGroups(favorites))}
-          >
-            <Icon name="star" />
-          </button>
-        )}
         <button
           type="button"
-          className="tool"
+          className="labelled"
           title="Buscar en esta carpeta y en sus subcarpetas (Ctrl+Mayús+F)"
           aria-label="Buscar en subcarpetas"
           disabled={!active}
           onClick={props.onSearch}
         >
           <Icon name="find" />
+          <span>Buscar</span>
         </button>
         <button
           type="button"
-          className="tool"
+          className="labelled"
           title="Filtrar por nombre (Ctrl+F)"
           aria-label="Filtrar por nombre"
           aria-pressed={filter !== null}
@@ -531,26 +530,17 @@ export function FilePane(props: Props) {
           onClick={toggleFilter}
         >
           <Icon name="search" />
+          <span>Filtrar</span>
         </button>
         <button
           type="button"
-          className="tool"
-          title="Actualizar (F5)"
-          aria-label="Actualizar"
+          className="labelled more"
+          aria-haspopup="menu"
           disabled={!active}
-          onClick={props.onRefresh}
+          onClick={(e) => openBelow(e, moreGroups())}
         >
-          <Icon name="refresh" />
-        </button>
-        <button
-          type="button"
-          className="tool"
-          title="Nueva carpeta"
-          aria-label="Nueva carpeta"
-          disabled={!active || props.locked}
-          onClick={props.onNewFolder}
-        >
-          <Icon name="newFolder" />
+          <Icon name="more" />
+          Más
         </button>
       </div>
 
@@ -678,12 +668,18 @@ export function FilePane(props: Props) {
                       <span className="col-name" title={entry.name}>
                         {native ? (
                           <img className="icon" src={native} alt="" draggable={false} />
+                        ) : entry.kind === "file" ? (
+                          <FileIcon name={entry.name} />
                         ) : (
-                          <Icon name={entry.kind === "file" ? fileIcon(entry.name) : "folder"} />
+                          <Icon name="folder" />
                         )}
                         <span>{entry.name}</span>
                         {entry.isLink && <em>enlace</em>}
-                        {mark && <em className="mark">{MARKS[mark]}</em>}
+                        {mark && (
+                          <em className="sign" role="img" title={MARKS[mark]} aria-label={MARKS[mark]}>
+                            {MARK_SIGNS[mark]}
+                          </em>
+                        )}
                       </span>
                       {columns.map((c) => {
                         const text = cell(entry, c.key);

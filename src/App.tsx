@@ -1,8 +1,8 @@
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
-import { Activity, type Draft } from "./Activity";
-import { api, errorText, isOpen, type Edit, type Job, type Task } from "./api";
+import { Activity, type ActivityTab, type Draft } from "./Activity";
+import { api, canRetry, errorText, isOpen, type Edit, type Job, type Task } from "./api";
 import { siteColor } from "./colors";
 import { ConfirmDialog, ProblemsDialog } from "./Dialogs";
 import { AboutDialog, ManualDialog, UpdateDialog } from "./Help";
@@ -13,7 +13,7 @@ import { newSchedule, ScheduleDialog } from "./ScheduleDialog";
 import { SettingsDialog } from "./SettingsDialog";
 import { SETTINGS_CHANGED } from "./StartPage";
 import { newVersion } from "./updates";
-import { REMOTE_CHANGED, Workspace, type TabInfo } from "./Workspace";
+import { RECONNECT, REMOTE_CHANGED, Workspace, type TabInfo } from "./Workspace";
 
 type Dialog =
   | { type: "overwriteEdit"; edit: Edit }
@@ -49,6 +49,13 @@ export function App() {
   const [notify, setNotify] = useState(() => localStorage.getItem(NOTIFY) !== "no");
   const [update, setUpdate] = useState<string | null>(null);
   const [announcing, setAnnouncing] = useState(false);
+  // Pestaña de la actividad que se ha pedido ver desde un aviso.
+  const [shown, setShown] = useState<{ tab: ActivityTab } | null>(null);
+  const showLog = useCallback(() => setShown({ tab: "log" }), []);
+  // Transferencias con fallos cuyo aviso sigue a la vista.
+  const [failed, setFailed] = useState<Job[]>([]);
+  // Pestañas sin conexión cuyo aviso se ha cerrado; vuelve a salir si se corta otra vez.
+  const [quiet, setQuiet] = useState<ReadonlySet<number>>(new Set());
   const [help, setHelp] = useState<{ x: number; y: number } | null>(null);
   const closeHelp = useCallback(() => setHelp(null), []);
 
@@ -65,6 +72,7 @@ export function App() {
 
   const updateInfo = useCallback((tab: number, next: TabInfo) => {
     setInfo((all) => ({ ...all, [tab]: next }));
+    if (next.up) setQuiet((all) => new Set([...all].filter((id) => id !== tab)));
   }, []);
 
   const updateDraft = useCallback((key: number, draft: Draft | null) => {
@@ -77,13 +85,22 @@ export function App() {
   useEffect(() => {
     const stops = [
       listen<{ tab: number; line: string }>("log", ({ payload }) => addLog(payload.tab, payload.line)),
-      listen<Job>("transfer", ({ payload }) =>
+      listen<Job>("transfer", ({ payload }) => {
         setJobs((all) =>
           all.some((j) => j.id === payload.id)
             ? all.map((j) => (j.id === payload.id ? payload : j))
             : [payload, ...all],
-        ),
-      ),
+        );
+        if (canRetry(payload)) {
+          const reasons = payload.error ? [payload.error] : payload.problems;
+          reasons.forEach((text) => addLog(payload.tab, `${payload.label}: ${text}`));
+        }
+        // Al reintentarla, su aviso deja de valer.
+        setFailed((all) => {
+          const rest = all.filter((j) => j.id !== payload.id);
+          return canRetry(payload) ? [...rest, payload] : rest.length < all.length ? rest : all;
+        });
+      }),
       listen<Edit[]>("edits", ({ payload }) => {
         setEdits(payload);
         const changed = new Set(payload.filter((e) => e.changed).map((e) => e.id));
@@ -214,6 +231,7 @@ export function App() {
     setDrafts((all) => all.filter((d) => d.error === null));
     for (const job of jobs) if (!isOpen(job)) void api.remove(job.id);
     setJobs((all) => all.filter(isOpen));
+    setFailed([]);
   };
 
   const close = () => setDialog(null);
@@ -335,6 +353,63 @@ export function App() {
             </button>
           </div>
         ))}
+        {tabs.map((id) => {
+          const { server, up } = info[id] ?? {};
+          if (!server || up || quiet.has(id)) return null;
+          return (
+            <div key={`corte${id}`} className="notice bar error" role="alert">
+              <span>
+                Se ha cortado la conexión con <strong>{server.site ?? server.host}</strong>.
+              </span>
+              <button type="button" onClick={showLog}>
+                Ver registro
+              </button>
+              <button
+                type="button"
+                onClick={() => window.dispatchEvent(new CustomEvent(RECONNECT, { detail: id }))}
+              >
+                Volver a conectar
+              </button>
+              <button
+                type="button"
+                className="tool"
+                aria-label="Cerrar el aviso"
+                onClick={() => setQuiet((all) => new Set(all).add(id))}
+              >
+                <Icon name="close" />
+              </button>
+            </div>
+          );
+        })}
+        {failed.length > 0 && (
+          <div className="notice bar error" role="alert">
+            <span>
+              {failed.length === 1 ? (
+                <>
+                  No se ha podido {failed[0]!.direction === "upload" ? "subir" : "bajar"} todo:{" "}
+                  <strong>{failed[0]!.label}</strong>. {failed[0]!.error ?? failed[0]!.problems[0]}
+                </>
+              ) : (
+                `${failed.length} transferencias han tenido fallos.`
+              )}
+            </span>
+            <button type="button" onClick={showLog}>
+              Ver registro
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShown({ tab: "jobs" });
+                setFailed([]);
+              }}
+            >
+              Ver transferencias
+            </button>
+            <button type="button" className="tool" aria-label="Cerrar el aviso" onClick={() => setFailed([])}>
+              <Icon name="close" />
+            </button>
+          </div>
+        )}
         {tabs.map((id) => (
           <Workspace
             key={id}
@@ -345,6 +420,7 @@ export function App() {
             onLog={addLog}
             onDraft={updateDraft}
             onSchedule={schedule}
+            onShowLog={showLog}
           />
         ))}
       </div>
@@ -363,6 +439,7 @@ export function App() {
         onResume={(wanted) => void resume(wanted)}
         onUploadEdit={(edit) => void uploadEdit(edit)}
         onCloseEdit={closeEdit}
+        show={shown}
       />
 
       {dialog?.type === "overwriteEdit" && (

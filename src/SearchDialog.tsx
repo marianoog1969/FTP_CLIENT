@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { api, asError, errorText, newTask, type Found, type Hit, type SearchEnd } from "./api";
 import { Modal } from "./Dialogs";
 import { bytes, count, when } from "./format";
-import { fileIcon, Icon } from "./Icon";
+import { FileIcon, Icon } from "./Icon";
 import type { Side } from "./paths";
 
 const ROW = 28;
@@ -145,7 +145,7 @@ export function SearchDialog({ tab, side, dir, canSend, onShow, onSend, onClose 
                 onClick={() => setChosen(index)}
                 onDoubleClick={() => onShow(folder, entry.name)}
               >
-                <Icon name={entry.kind === "file" ? fileIcon(entry.name) : "folder"} />
+                {entry.kind === "file" ? <FileIcon name={entry.name} /> : <Icon name="folder" />}
                 <span title={entry.name}>{entry.name}</span>
                 <span title={folder}>{relative(folder, dir)}</span>
                 <span>{entry.kind === "file" ? bytes(entry.size) : ""}</span>

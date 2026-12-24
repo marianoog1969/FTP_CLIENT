@@ -1,6 +1,6 @@
 [package]
 name = "cliente-ftp"
-version = "0.4.0"
+version = "0.5.0"
 description = "Cliente FTP, FTPS y SFTP para Windows"
 edition = "2021"
 rust-version = "1.94"

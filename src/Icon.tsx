@@ -1,9 +1,9 @@
 const PATHS = {
+  more: "M3.5 8h.01M8 8h.01M12.5 8h.01",
+  edit: "M3 13l.7-3L10.5 3.2l2.3 2.3L6 12.3zM9 4.7 11.3 7",
+  back: "M13 8H3M7 4 3 8l4 4",
   up: "M8 13V3M3.5 7.5 8 3l4.5 4.5",
-  refresh: "M13 8a5 5 0 1 1-1.6-3.7M13 2v3h-3",
-  newFolder: "M1.5 12.5v-9h4l1.5 2h7.5v7zM8 7.5v3M6.5 9h3",
   folder: "M1.5 12.5v-9h4l1.5 2h7.5v7z",
-  tree: "M2 3h5M4 3v9.5h4M4 7.5h4M9 7.5h5M9 12.5h5",
   file: "M3.5 1.5h6l3 3v10h-9zM9.5 1.5v3h3",
   code: "M3.5 1.5h6l3 3v10h-9zM9.5 1.5v3h3M7 8 5.5 9.75 7 11.5M9 8l1.5 1.75L9 11.5",
   archive: "M3.5 1.5h9v13h-9zM8 1.5v1.5M8 4.5V6M8 7.5V9M7 10.5h2V12H7z",
@@ -30,7 +30,6 @@ const PATHS = {
   music:
     "M6 12V3.5l7-1.5v8.5M6 12a2 1.5 0 1 1-4 0 2 1.5 0 0 1 4 0zM13 10.5a2 1.5 0 1 1-4 0 2 1.5 0 0 1 4 0z",
   videos: "M1.5 3h13v10h-13zM6.5 5.5v5l4-2.5z",
-  star: "m8 1.8 1.9 4 4.3.5-3.2 3 .9 4.3L8 11.4l-3.9 2.2.9-4.3-3.2-3 4.3-.5z",
   columns: "M2 2.5h12v11H2zM6 2.5v11M10 2.5v11",
   compare: "M2 3h4.5v10H2zM9.5 3H14v10H9.5zM8 1.5v13",
   clock: "M8 14.5a6.5 6.5 0 1 0 0-13 6.5 6.5 0 0 0 0 13zM8 4.5V8l2.5 1.5",
@@ -42,27 +41,33 @@ const PATHS = {
 
 export type IconName = keyof typeof PATHS;
 
-export const Icon = ({ name }: { name: IconName }) => (
-  <svg className={`icon icon-${name}`} viewBox="0 0 16 16" aria-hidden="true">
+export const Icon = ({ name, tint }: { name: IconName; tint?: string }) => (
+  <svg className={`icon icon-${name}`} viewBox="0 0 16 16" data-tint={tint} aria-hidden="true">
     <path d={PATHS[name]} />
   </svg>
 );
 
-const KINDS: [IconName, string][] = [
-  ["pictures", "png jpg jpeg gif webp svg bmp ico tif tiff psd ai"],
-  ["music", "mp3 wav flac ogg m4a aac"],
-  ["videos", "mp4 mkv avi mov webm wmv"],
-  ["documents", "pdf doc docx odt rtf txt md xls xlsx ods csv ppt pptx odp log"],
-  ["archive", "zip rar 7z gz tar tgz bz2 xz iso"],
+/** Icono, color y extensiones de cada tipo de archivo. */
+const KINDS: [IconName, string, string][] = [
+  ["pictures", "image", "png jpg jpeg gif webp svg bmp ico tif tiff psd ai"],
+  ["music", "audio", "mp3 wav flac ogg m4a aac"],
+  ["videos", "video", "mp4 mkv avi mov webm wmv"],
+  ["documents", "pdf", "pdf"],
+  ["documents", "text", "doc docx odt rtf txt md log"],
+  ["documents", "sheet", "xls xlsx ods csv"],
+  ["documents", "slides", "ppt pptx odp"],
+  ["archive", "archive", "zip rar 7z gz tar tgz bz2 xz iso"],
   [
+    "code",
     "code",
     "html htm css scss js mjs ts tsx jsx php py rb java c cpp cs h rs go json xml yml yaml sql sh bat ps1 ini conf env htaccess",
   ],
 ];
 const BY_EXTENSION = new Map(
-  KINDS.flatMap(([icon, list]) => list.split(" ").map((e) => [e, icon] as const)),
+  KINDS.flatMap(([name, tint, list]) => list.split(" ").map((e) => [e, { name, tint }] as const)),
 );
 
-/** Icono según la extensión del archivo. */
-export const fileIcon = (name: string): IconName =>
-  BY_EXTENSION.get(name.slice(name.lastIndexOf(".") + 1).toLowerCase()) ?? "file";
+/** Icono y color según la extensión del archivo. */
+export const FileIcon = ({ name }: { name: string }) => (
+  <Icon {...(BY_EXTENSION.get(name.slice(name.lastIndexOf(".") + 1).toLowerCase()) ?? { name: "file" })} />
+);

@@ -4,7 +4,7 @@
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex as StdMutex,
+        Mutex as StdMutex, OnceLock, Weak,
     },
     time::{Duration, Instant},
 };
@@ -20,6 +20,13 @@ type Client = Box<dyn RemoteClient>;
 
 /// Tras este tiempo sin usarla se comprueba que la conexión siga viva.
 const IDLE: Duration = Duration::from_secs(15);
+/// Cada cuánto se mira si la conexión de navegación sigue viva.
+const WATCH: Duration = Duration::from_secs(30);
+/// Lo que se espera la respuesta en esa comprobación.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Se llama cuando la conexión de navegación se pierde (`false`) o se recupera (`true`).
+pub type OnLink = Box<dyn Fn(bool) + Send + Sync>;
 pub const DEFAULT_CONNECTIONS: usize = 3;
 pub const MAX_CONNECTIONS: usize = 8;
 
@@ -29,6 +36,9 @@ pub struct Session {
     pool: Pool,
     closed: AtomicBool,
     exact_times: AtomicBool,
+    /// Lo último que se ha sabido de la conexión de navegación.
+    up: AtomicBool,
+    on_link: OnceLock<OnLink>,
 }
 
 struct Browse {
@@ -192,6 +202,8 @@ impl Session {
             browse: Mutex::new(Browse { client: Some(client), used: Instant::now() }),
             pool: Pool::new(DEFAULT_CONNECTIONS),
             closed: AtomicBool::new(false),
+            up: AtomicBool::new(true),
+            on_link: OnceLock::new(),
         };
         Ok((session, path, entries))
     }
@@ -204,6 +216,8 @@ impl Session {
             pool: Pool::new(DEFAULT_CONNECTIONS),
             closed: AtomicBool::new(true),
             exact_times: AtomicBool::new(false),
+            up: AtomicBool::new(true),
+            on_link: OnceLock::new(),
         }
     }
 
@@ -224,10 +238,65 @@ impl Session {
             }
         }
         if browse.client.is_none() {
-            browse.client = Some(engine::connect(&self.ctx).await?);
+            self.reconnect(&mut browse).await?;
         }
         browse.used = Instant::now();
         Ok(BrowseLease(browse))
+    }
+
+    async fn reconnect(&self, browse: &mut Browse) -> Result<()> {
+        let connected = engine::connect(&self.ctx).await;
+        self.report(connected.is_ok());
+        browse.client = Some(connected?);
+        browse.used = Instant::now();
+        Ok(())
+    }
+
+    fn report(&self, up: bool) {
+        if self.up.swap(up, Ordering::Relaxed) != up && !self.closed.load(Ordering::Relaxed) {
+            if let Some(on_link) = self.on_link.get() {
+                on_link(up);
+            }
+        }
+    }
+
+    /// Vigila la conexión de navegación hasta que se cierre la sesión.
+    pub async fn watch(session: Weak<Self>, on_link: OnLink) {
+        if let Some(session) = session.upgrade() {
+            let _ = session.on_link.set(on_link);
+        }
+        loop {
+            tokio::time::sleep(WATCH).await;
+            match session.upgrade() {
+                Some(session) if !session.closed.load(Ordering::Relaxed) => session.check().await,
+                _ => return,
+            }
+        }
+    }
+
+    /// Comprueba que la conexión siga viva. Si se ha caído lo intenta una vez: con eso basta cuando el
+    /// servidor la cierra por inactiva. Después no insiste hasta que alguien la necesite.
+    pub async fn check(&self) {
+        // Si está ocupada, quien la usa ya verá si falla.
+        let Ok(mut browse) = self.browse.try_lock() else { return };
+        if !self.up.load(Ordering::Relaxed) {
+            return;
+        }
+        let idle = browse.used.elapsed();
+        if let Some(client) = browse.client.as_mut() {
+            if idle < IDLE {
+                return;
+            }
+            let alive = tokio::time::timeout(PROBE_TIMEOUT, client.home()).await;
+            if alive.is_ok_and(|r| !r.is_err_and(|e| e.is_lost())) {
+                return;
+            }
+            (self.ctx.log)("Conexión perdida. Reconectando".into());
+            browse.client = None;
+        }
+        if let Err(error) = self.reconnect(&mut browse).await {
+            (self.ctx.log)(format!("No se ha podido reconectar: {error}"));
+        }
     }
 
     pub async fn list(&self, path: &str) -> Result<(String, Vec<Entry>)> {

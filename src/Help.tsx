@@ -5,7 +5,7 @@ import { Modal } from "./Dialogs";
 import { bytes } from "./format";
 import { newVersion } from "./updates";
 
-const PUBLISHER = "Servicio de Informática CIS GUILLERMO MIRANDA - MURCIA";
+export const PUBLISHER = "Servicio de Informática CIS GUILLERMO MIRANDA - MURCIA";
 
 const Key = ({ children }: { children: ReactNode }) => <kbd>{children}</kbd>;
 
@@ -15,13 +15,14 @@ const CHAPTERS: { title: string; body: ReactNode }[] = [
     body: (
       <>
         <p>
-          Al abrir el programa salen tus sitios guardados. Elige uno y pulsa <b>Conectar</b>, o haz
-          doble clic sobre él.
+          Al abrir el programa sale una bienvenida de dos segundos, que puedes saltar con un clic.
+          Después salen tus sitios guardados, con los que has usado hace poco arriba. Haz
+          doble clic en uno para conectar. El lápiz abre sus datos, por si hay que cambiarlos.
         </p>
         <h4>Un servidor nuevo</h4>
         <ol>
           <li>
-            Pulsa <b>Nuevo</b> y elige el protocolo que te haya dado quien administra el servidor.
+            Pulsa <b>Nuevo sitio</b> y elige el protocolo que te haya dado quien administra el servidor.
           </li>
           <li>Escribe el servidor, el usuario y la contraseña.</li>
           <li>
@@ -37,6 +38,11 @@ const CHAPTERS: { title: string; body: ReactNode }[] = [
         <p>
           La primera vez se muestra la huella del servidor. Compárala con la que te dé quien lo
           administra. Si más adelante cambia, el programa te avisa antes de conectar.
+        </p>
+        <h4>Si se corta la conexión</h4>
+        <p>
+          Junto al nombre del servidor, un punto verde indica que hay conexión. Si se corta se pone rojo y
+          sale un aviso, con el que puedes volver a conectar o ver qué ha pasado en el registro.
         </p>
         <h4>Varias conexiones</h4>
         <p>
@@ -66,11 +72,19 @@ const CHAPTERS: { title: string; body: ReactNode }[] = [
           Pulsa cualquier carpeta de la ruta para ir a ella. Si pulsas en el hueco libre de la ruta,
           puedes escribirla.
         </p>
+        <p>
+          El árbol del servidor empieza en la carpeta del sitio. Si sales de ella, enseña todas las del
+          servidor.
+        </p>
+        <p>
+          En <b>Más</b> están las órdenes que se usan menos: crear una carpeta, actualizar, ver u ocultar
+          el árbol y las carpetas favoritas.
+        </p>
         <h4>Encontrar un archivo</h4>
         <p>
-          El botón de la lupa, o <Key>Ctrl+F</Key>, filtra la carpeta abierta por nombre. Puedes usar
-          comodines, como <code>*.jpg</code>. El botón de al lado, o <Key>Ctrl+Mayús+F</Key>, busca
-          también en las subcarpetas.
+          <b>Filtrar</b>, o <Key>Ctrl+F</Key>, deja a la vista solo los archivos de la carpeta abierta con
+          ese nombre. Puedes usar comodines, como <code>*.jpg</code>. <b>Buscar</b>, o{" "}
+          <Key>Ctrl+Mayús+F</Key>, mira también en las subcarpetas.
         </p>
         <h4>Copiar y pegar</h4>
         <p>
@@ -84,8 +98,8 @@ const CHAPTERS: { title: string; body: ReactNode }[] = [
         </p>
         <h4>Favoritas</h4>
         <p>
-          La estrella guarda la carpeta abierta y te lleva a las que ya tengas. Cada sitio tiene las
-          suyas.
+          En el menú <b>Más</b> puedes guardar la carpeta abierta y volver a las que ya tengas. Cada sitio
+          tiene las suyas.
         </p>
       </>
     ),
@@ -95,8 +109,8 @@ const CHAPTERS: { title: string; body: ReactNode }[] = [
     body: (
       <>
         <p>
-          El panel de abajo muestra lo que se está copiando. Cada transferencia se puede pausar,
-          reanudar o cancelar.
+          La barra de abajo muestra cuánto falta y a qué velocidad se copia. Pulsa <b>Transferencias</b> para
+          ver cada una y pausarla, reanudarla o cancelarla. Si alguna falla, sale un aviso arriba.
         </p>
         <ul>
           <li>Si se corta la conexión, el programa lo vuelve a intentar hasta cinco veces.</li>
@@ -163,6 +177,20 @@ const CHAPTERS: { title: string; body: ReactNode }[] = [
           <b>Comparar</b>, entre los dos paneles, señala en qué se diferencian las carpetas abiertas. No
           mira dentro de las subcarpetas ni cambia nada.
         </p>
+        <ul>
+          <li>
+            <b>+</b> solo está en ese lado.
+          </li>
+          <li>
+            <b>↑</b> es más reciente que el del otro lado.
+          </li>
+          <li>
+            <b>↓</b> es más antiguo.
+          </li>
+          <li>
+            <b>≠</b> es distinto.
+          </li>
+        </ul>
         <h4>Sincronizar</h4>
         <p>
           <b>Sincronizar</b> compara la carpeta abierta en este equipo con la abierta en el servidor.
@@ -185,7 +213,8 @@ const CHAPTERS: { title: string; body: ReactNode }[] = [
         </p>
         <h4>Programarla</h4>
         <p>
-          <b>Programar…</b>, en esa misma ventana, la repite a una hora o cada cierto tiempo. El reloj
+          <b>Programar…</b>, en esa misma ventana, la repite a una hora o cada cierto tiempo. Se
+          prepara en cuatro pasos y el último resume lo que va a hacer. El reloj
           de arriba enseña todas las que hay y cómo fue la última vez.
         </p>
         <ul>
@@ -218,7 +247,7 @@ const CHAPTERS: { title: string; body: ReactNode }[] = [
         <h4>Ordenarlos</h4>
         <p>
           Escribe una <b>Carpeta</b> en cada sitio para agruparlos en la lista. Con un <b>color</b>
-          reconocerás su pestaña de un vistazo.
+          reconocerás su pestaña y su nombre de un vistazo.
         </p>
         <h4>Solo lectura</h4>
         <p>
@@ -233,7 +262,7 @@ const CHAPTERS: { title: string; body: ReactNode }[] = [
         <h4>Llevar los sitios a otro equipo</h4>
         <ol>
           <li>
-            Pulsa <b>Exportar…</b>, debajo de la lista de sitios, y guarda el archivo.
+            Pulsa <b>Exportar…</b>, encima de los sitios, y guarda el archivo.
           </li>
           <li>
             En el otro equipo, pulsa <b>Importar…</b> y elige ese archivo.
@@ -302,7 +331,7 @@ const CHAPTERS: { title: string; body: ReactNode }[] = [
         </p>
         <h4>No acepta la contraseña</h4>
         <p>
-          Escríbela otra vez en el sitio y pulsa <b>Guardar y conectar</b>.
+          Abre el sitio con el lápiz, escríbela otra vez y pulsa <b>Guardar y conectar</b>.
         </p>
         <h4>Un archivo no se puede subir o borrar</h4>
         <p>

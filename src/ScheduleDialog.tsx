@@ -212,6 +212,8 @@ export function ScheduleDialog({ draft, onClose }: Props) {
   );
 }
 
+const STEPS = ["Carpetas", "Qué hacer", "Cuándo", "Resumen"];
+
 interface FormProps {
   initial: Task;
   sites: Site[];
@@ -222,6 +224,9 @@ interface FormProps {
 
 function TaskForm({ initial, sites, problem, onSave, onCancel }: FormProps) {
   const [task, setTask] = useState(initial);
+  const last = STEPS.length - 1;
+  // Una que ya existe se abre por el resumen, y desde ahí se va a lo que se quiera cambiar.
+  const [step, setStep] = useState(task.id ? last : 0);
   const set = (patch: Partial<Task>) => setTask((t) => ({ ...t, ...patch }));
   const site = sites.find((s) => s.id === task.site);
   const { when } = task;
@@ -233,163 +238,206 @@ function TaskForm({ initial, sites, problem, onSave, onCancel }: FormProps) {
   };
   const submit = (event: FormEvent) => {
     event.preventDefault();
+    if (step < last) return setStep(step + 1);
     void onSave({ ...task, name });
   };
 
   return (
     <Modal title={task.id ? "Cambiar la sincronización" : "Programar una sincronización"} onClose={onCancel}>
       <form className="form" onSubmit={submit}>
-        <label>
-          Nombre
-          <input
-            autoFocus
-            placeholder={site?.name}
-            value={task.name}
-            onChange={(e) => set({ name: e.target.value })}
-          />
-        </label>
-        <label>
-          Sitio
-          <select
-            required
-            value={task.site}
-            onChange={(e) => {
-              const next = sites.find((s) => s.id === e.target.value);
-              set({ site: e.target.value, ...(next?.readOnly && { mode: "download" }) });
-            }}
-          >
-            {!site && <option value="">Elige un sitio</option>}
-            {sites.map((s) => (
-              <option key={s.id} value={s.id}>
-                {s.name}
-              </option>
-            ))}
-          </select>
-        </label>
-        {site && !site.hasPassword && !site.keyFile && (
-          <p className="notice warn">
-            Este sitio no tiene la contraseña guardada. Sin ella no se puede conectar solo.
-          </p>
-        )}
-        <div className="fields">
-          <label className="grow">
-            Carpeta de este equipo
-            <input
-              required
-              spellCheck={false}
-              value={task.localDir}
-              onChange={(e) => set({ localDir: e.target.value })}
-            />
-          </label>
-          <button type="button" onClick={() => void pickFolder()}>
-            Elegir…
-          </button>
-        </div>
-        <label>
-          Carpeta del servidor
-          <input
-            required
-            spellCheck={false}
-            pattern="/.*"
-            title="Empieza por /"
-            placeholder="/"
-            value={task.remoteDir}
-            onChange={(e) => set({ remoteDir: e.target.value })}
-          />
-        </label>
-        <label>
-          Qué hacer
-          <select value={task.mode} onChange={(e) => set({ mode: e.target.value as SyncMode })}>
-            {(Object.keys(SYNC_MODES) as SyncMode[]).map((mode) => (
-              <option key={mode} value={mode} disabled={site?.readOnly && mode !== "download"}>
-                {SYNC_MODES[mode].label}. {SYNC_MODES[mode].detail}
-              </option>
-            ))}
-          </select>
-        </label>
-        {task.mode !== "both" && (
-          <label className="check">
-            <input
-              type="checkbox"
-              checked={task.deleteExtra}
-              onChange={(e) => set({ deleteExtra: e.target.checked })}
-            />
-            {task.mode === "upload"
-              ? "Borrar del servidor lo que ya no esté en este equipo. No se puede deshacer."
-              : "Mandar a la papelera lo que ya no esté en el servidor."}
-          </label>
-        )}
-        <label>
-          Cuándo
-          <select
-            value={when.kind}
-            onChange={(e) =>
-              set({
-                when:
-                  e.target.value === "every"
-                    ? { kind: "every", minutes: 60 }
-                    : { kind: "daily", time: "20:00", days: [1, 2, 3, 4, 5] },
-              })
-            }
-          >
-            <option value="daily">A una hora</option>
-            <option value="every">Cada cierto tiempo</option>
-          </select>
-        </label>
-        {when.kind === "every" ? (
-          <label>
-            Cada
-            <span className="unit">
-              <input
-                required
-                type="number"
-                min={5}
-                max={10080}
-                value={when.minutes || ""}
-                onChange={(e) => set({ when: { ...when, minutes: Number(e.target.value) } })}
-              />
-              minutos
-            </span>
-          </label>
-        ) : (
-          <div className="fields">
+        <ol className="steps">
+          {STEPS.map((label, i) => (
+            <li
+              key={label}
+              aria-current={i === step ? "step" : undefined}
+              className={i < step ? "past" : undefined}
+            >
+              <button type="button" disabled={i >= step} onClick={() => setStep(i)}>
+                <b>{i + 1}</b>
+                {label}
+              </button>
+            </li>
+          ))}
+        </ol>
+        {step === 3 && (
+          <>
+            <Summary task={task} site={site} />
             <label>
-              Hora
+              Nombre
               <input
-                required
-                type="time"
-                value={when.time}
-                onChange={(e) => set({ when: { ...when, time: e.target.value } })}
+                autoFocus
+                placeholder={site?.name}
+                value={task.name}
+                onChange={(e) => set({ name: e.target.value })}
               />
             </label>
-            <div className="days" role="group" aria-label="Días">
-              {DAYS.map((label, i) => {
-                const day = i + 1;
-                const on = when.days.includes(day);
-                return (
-                  <button
-                    key={day}
-                    type="button"
-                    aria-label={DAY_NAMES[i]}
-                    aria-pressed={on}
-                    onClick={() => {
-                      const days = on ? when.days.filter((d) => d !== day) : [...when.days, day].sort();
-                      set({ when: { ...when, days } });
-                    }}
-                  >
-                    {label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+          </>
         )}
-        <p className="hint">
-          Nunca reemplaza un archivo del destino que sea más reciente: esos quedan para hacerlos a
-          mano.
+        {step === 0 && (
+          <>
+            <label>
+              Sitio
+              <select
+                required
+                value={task.site}
+                onChange={(e) => {
+                  const next = sites.find((s) => s.id === e.target.value);
+                  set({ site: e.target.value, ...(next?.readOnly && { mode: "download" }) });
+                }}
+              >
+                {!site && <option value="">Elige un sitio</option>}
+                {sites.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {site && !site.hasPassword && !site.keyFile && (
+              <p className="notice warn">
+                Este sitio no tiene la contraseña guardada. Sin ella no se puede conectar solo.
+              </p>
+            )}
+            <div className="fields">
+              <label className="grow">
+                Carpeta de este equipo
+                <input
+                  required
+                  spellCheck={false}
+                  value={task.localDir}
+                  onChange={(e) => set({ localDir: e.target.value })}
+                />
+              </label>
+              <button type="button" onClick={() => void pickFolder()}>
+                Elegir…
+              </button>
+            </div>
+            <label>
+              Carpeta del servidor
+              <input
+                required
+                spellCheck={false}
+                pattern="/.*"
+                title="Empieza por /"
+                placeholder="/"
+                value={task.remoteDir}
+                onChange={(e) => set({ remoteDir: e.target.value })}
+              />
+            </label>
+          </>
+        )}
+        {step === 1 && (
+          <>
+            <fieldset className="choices">
+              {(Object.keys(SYNC_MODES) as SyncMode[]).map((mode) => (
+                <label key={mode} className="check">
+                  <input
+                    type="radio"
+                    name="mode"
+                    checked={task.mode === mode}
+                    disabled={site?.readOnly && mode !== "download"}
+                    onChange={() => set({ mode })}
+                  />
+                  <span>
+                    <strong>{SYNC_MODES[mode].label}</strong>
+                    {SYNC_MODES[mode].detail}
+                  </span>
+                </label>
+              ))}
+            </fieldset>
+            {task.mode !== "both" && (
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={task.deleteExtra}
+                  onChange={(e) => set({ deleteExtra: e.target.checked })}
+                />
+                {task.mode === "upload"
+                  ? "Borrar del servidor lo que ya no esté en este equipo. No se puede deshacer."
+                  : "Mandar a la papelera lo que ya no esté en el servidor."}
+              </label>
+            )}
+          </>
+        )}
+        {step === 2 && (
+          <>
+            <label>
+              Cuándo
+              <select
+                value={when.kind}
+                onChange={(e) =>
+                  set({
+                    when:
+                      e.target.value === "every"
+                        ? { kind: "every", minutes: 60 }
+                        : { kind: "daily", time: "20:00", days: [1, 2, 3, 4, 5] },
+                  })
+                }
+              >
+                <option value="daily">A una hora</option>
+                <option value="every">Cada cierto tiempo</option>
+              </select>
+            </label>
+            {when.kind === "every" ? (
+              <label>
+                Cada
+                <span className="unit">
+                  <input
+                    required
+                    type="number"
+                    min={5}
+                    max={10080}
+                    value={when.minutes || ""}
+                    onChange={(e) => set({ when: { ...when, minutes: Number(e.target.value) } })}
+                  />
+                  minutos
+                </span>
+              </label>
+            ) : (
+              <div className="fields">
+                <label>
+                  Hora
+                  <input
+                    required
+                    type="time"
+                    value={when.time}
+                    onChange={(e) => set({ when: { ...when, time: e.target.value } })}
+                  />
+                </label>
+                <div className="days" role="group" aria-label="Días">
+                  {DAYS.map((label, i) => {
+                    const day = i + 1;
+                    const on = when.days.includes(day);
+                    return (
+                      <button
+                        key={day}
+                        type="button"
+                        aria-label={DAY_NAMES[i]}
+                        aria-pressed={on}
+                        onClick={() => {
+                          const days = on ? when.days.filter((d) => d !== day) : [...when.days, day].sort();
+                          set({ when: { ...when, days } });
+                        }}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </>
+        )}
+        <p className="hint" hidden={step !== 1}>
+          Nunca reemplaza un archivo del destino que sea más reciente: esos quedan para hacerlos a mano.
         </p>
         {problem}
         <div className="actions">
+          {step > 0 && (
+            <button type="button" className="first" onClick={() => setStep(step - 1)}>
+              Atrás
+            </button>
+          )}
           <button type="button" onClick={onCancel}>
             Cancelar
           </button>
@@ -398,10 +446,43 @@ function TaskForm({ initial, sites, problem, onSave, onCancel }: FormProps) {
             className="primary"
             disabled={when.kind === "daily" && when.days.length === 0}
           >
-            Guardar
+            {step < last ? "Siguiente" : task.id ? "Guardar" : "Programar"}
           </button>
         </div>
       </form>
     </Modal>
+  );
+}
+
+/** Lo que va a pasar, dicho entero antes de guardarlo. */
+function Summary({ task, site }: { task: Task; site: Site | undefined }) {
+  const deletes = task.deleteExtra && task.mode !== "both";
+  const up = task.mode === "upload";
+  const what = {
+    upload: "Subirá al servidor lo que sea nuevo o haya cambiado en este equipo.",
+    download: "Bajará a este equipo lo que sea nuevo o haya cambiado en el servidor.",
+    both: "Copiará en los dos sentidos lo que sea nuevo o haya cambiado.",
+  }[task.mode];
+  return (
+    <dl className="summary">
+      <dt>Cuándo</dt>
+      <dd>{describe(task)}</dd>
+      <dt>{up || task.mode === "both" ? "Desde" : "Hacia"}</dt>
+      <dd>Este equipo, {task.localDir}</dd>
+      <dt>{up ? "Hacia" : task.mode === "both" ? "Y desde" : "Desde"}</dt>
+      <dd>
+        {site?.name}, {task.remoteDir}
+      </dd>
+      <dt>Qué hará</dt>
+      <dd>{what}</dd>
+      <dt>Borrar</dt>
+      <dd className={deletes && up ? "bad" : undefined}>
+        {!deletes
+          ? "No borrará nada."
+          : up
+            ? "Borrará del servidor lo que ya no esté en este equipo. No se puede deshacer."
+            : "Mandará a la papelera lo que ya no esté en el servidor."}
+      </dd>
+    </dl>
   );
 }
